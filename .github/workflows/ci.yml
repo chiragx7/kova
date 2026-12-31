@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Build, Test, Sanitizers & Fuzz
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native C11 and OpenSSL dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc libssl-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Vet Go packages
+        run: go vet ./...
+
+      - name: Build kovac compiler
+        run: go build -o ./kovac ./cmd/kovac
+
+      - name: Run full test suite (unit, security, E2E, ASan & UBSan)
+        run: go test -count=1 -v -race ./...
+
+      - name: Run lexer and parser fuzzers
+        run: |
+          go test -fuzz=FuzzLexer -fuzztime=5s ./internal/lexer
+          go test -fuzz=FuzzParser -fuzztime=5s ./internal/parser
+
+      - name: Smoke-test CLI audit, sanitized run, and blocked attack
+        run: |
+          ./kovac audit examples/multi_pkg/main.kova
+          APP_ENV=ci ./kovac run examples/multi_pkg/main.kova --sanitize
+          if ./kovac run examples/attack_blocked.kova --manifest examples/attack_manifest.toml; then
+            echo "ERROR: attack_blocked.kova should have failed!"
+            exit 1
+          fi

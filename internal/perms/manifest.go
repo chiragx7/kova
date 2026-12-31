@@ -51,6 +51,8 @@ type Manifest struct {
 	HasDependencies bool                  // true if [dependencies] section was present
 }
 
+const maxManifestBytes = 64 * 1024
+
 // ParseManifest parses a minimal, strict `kova.toml` manifest.
 // Example:
 //
@@ -61,6 +63,9 @@ type Manifest struct {
 //	fast_json = []
 //	stripe_sdk = ["net(api.stripe.com)"]
 func ParseManifest(src string) (*Manifest, error) {
+	if len(src) > maxManifestBytes {
+		return nil, fmt.Errorf("kova.toml: manifest exceeds maximum allowed size (%d bytes)", maxManifestBytes)
+	}
 	m := &Manifest{
 		DepCeilings: make(map[string][]PermSpec),
 	}
@@ -77,10 +82,15 @@ func ParseManifest(src string) (*Manifest, error) {
 			if !strings.HasSuffix(line, "]") {
 				return nil, fmt.Errorf("kova.toml:%d: malformed section header %q", lineNo+1, line)
 			}
-			section = strings.TrimSpace(line[1 : len(line)-1])
-			if section == "dependencies" {
-				m.HasDependencies = true
+			secName := strings.TrimSpace(line[1 : len(line)-1])
+			if secName != "dependencies" {
+				return nil, fmt.Errorf("kova.toml:%d: unknown manifest section [%s] (only [dependencies] is allowed)", lineNo+1, secName)
 			}
+			if m.HasDependencies {
+				return nil, fmt.Errorf("kova.toml:%d: duplicate [dependencies] section", lineNo+1)
+			}
+			section = secName
+			m.HasDependencies = true
 			continue
 		}
 		eq := strings.IndexByte(line, '=')
@@ -134,6 +144,29 @@ func ParseManifest(src string) (*Manifest, error) {
 	return m, nil
 }
 
+func splitQuotedCommaList(s string) ([]string, error) {
+	var items []string
+	var cur strings.Builder
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' {
+			inQuote = !inQuote
+			cur.WriteByte(c)
+		} else if c == ',' && !inQuote {
+			items = append(items, cur.String())
+			cur.Reset()
+		} else {
+			cur.WriteByte(c)
+		}
+	}
+	if inQuote {
+		return nil, fmt.Errorf("unterminated quoted string in permission list")
+	}
+	items = append(items, cur.String())
+	return items, nil
+}
+
 func parsePermList(val string, lineNo int) ([]PermSpec, error) {
 	if !strings.HasPrefix(val, "[") || !strings.HasSuffix(val, "]") {
 		return nil, fmt.Errorf("kova.toml:%d: permissions must be a [...] list", lineNo)
@@ -142,8 +175,11 @@ func parsePermList(val string, lineNo int) ([]PermSpec, error) {
 	if inner == "" {
 		return nil, nil
 	}
+	items, err := splitQuotedCommaList(inner)
+	if err != nil {
+		return nil, fmt.Errorf("kova.toml:%d: %w", lineNo, err)
+	}
 	var specs []PermSpec
-	items := strings.Split(inner, ",")
 	for _, item := range items {
 		item = strings.TrimSpace(item)
 		if item == "" {

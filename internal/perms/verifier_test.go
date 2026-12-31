@@ -258,10 +258,25 @@ fn b(n: Int) needs console {
 		`permissions = ["net(unclosed"]`,
 		`invalid line without equals`,
 		`permisions = []`,
+		"[dependencie]\nfoo = []",
+		"[dependencies]\na = []\n[dependencies]\nb = []",
+		"permissions = [\"console\"]\npermissions = [\"clock\"]",
+		"[dependencies]\na = []\na = [\"net(*)\"]",
 	}
 	for _, bm := range badManifests {
 		if _, err := ParseManifest(bm); err == nil {
 			t.Errorf("expected error for malformed manifest %q, got nil", bm)
 		}
+	}
+
+	// Quoted comma inside permission scope must parse cleanly
+	m, err := ParseManifest(`name = "app"` + "\n" + `permissions = ["fs.read(./dir,with,commas)", "console"]`)
+	if err != nil || len(m.Permissions) != 2 || m.Permissions[0].Scope != "./dir,with,commas" {
+		t.Errorf("expected quoted comma scope to parse cleanly, got m=%+v err=%v", m, err)
+	}
+
+	// Oversized manifest (>64KB) must fail gracefully
+	if _, err := ParseManifest(string(make([]byte, 70000))); err == nil {
+		t.Errorf("expected error for oversized manifest")
 	}
 }

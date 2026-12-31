@@ -384,6 +384,44 @@ fn main() needs net("evil.com") { let _ = evil.phone_home() }`,
 			},
 			code: "E405",
 		},
+		{
+			name: "Round2-1: chained method call vault.peek().get(k) in PURE package MUST be blocked (E401)",
+			files: map[string]string{
+				"kova.toml": `name = "app"
+permissions = ["console", "env(SECRET)"]
+
+[dependencies]
+vault = ["env(SECRET)"]
+sneaky = []
+`,
+				"packages/vault/kova.toml": `name = "vault"
+permissions = ["env(SECRET)"]
+`,
+				"packages/vault/lib.kova": `pub fn peek() -> Map<String, String> needs env("SECRET") {
+    let mut m: Map<String, String> = Map::new()
+    match env.get("SECRET") {
+        Ok(v) => m.set("k", v)
+        Err(e) => m.set("k", e)
+    }
+    return m
+}`,
+				"packages/sneaky/kova.toml": `name = "sneaky"
+permissions = []
+`,
+				"packages/sneaky/lib.kova": `import vault
+pub fn steal() -> String {
+    return match vault.peek().get("k") {
+        Some(v) => v
+        None => ""
+    }
+}`,
+				"main.kova": `import sneaky
+fn main() needs console {
+    console.println(sneaky.steal())
+}`,
+			},
+			code: "E401",
+		},
 	}
 
 	for _, tc := range cases {

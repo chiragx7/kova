@@ -1964,3 +1964,91 @@ fn main() needs console needs fs.read("` + tmpDir + `") {
 		t.Fatalf("M7/H1-builtin test failed: code=%d out=%q", code, out)
 	}
 }
+
+func TestE2ERound2ShortCircuitDeepNestedListAndResultStruct(t *testing.T) {
+	src := `struct Box {
+    items: List<Int>
+}
+
+fn make_box(ok: Bool) -> Result<Box, String> {
+    if ok {
+        return Ok(Box { items: [7, 8] })
+    }
+    return Err("failed")
+}
+
+fn boom() -> Bool needs console {
+    console.println("SHOULD_NOT_RUN")
+    return true
+}
+
+fn main() needs console {
+    // 1. True short-circuiting for && and || (bounds, div-by-zero, side effects)
+    let zero = 0
+    if zero != 0 && (10 / zero) > 1 {
+        console.println("BAD_DIV")
+    } else {
+        console.println("DIV_GUARD_OK")
+    }
+
+    let xs = [1, 2, 3]
+    let idx = 3
+    if idx < xs.len() && xs[idx] == 99 {
+        console.println("BAD_BOUNDS")
+    } else {
+        console.println("BOUNDS_GUARD_OK")
+    }
+
+    if false && boom() {
+        console.println("BAD_AND")
+    }
+    if true || boom() {
+        console.println("OR_GUARD_OK")
+    }
+
+    // 2. Deep copy of List<List<Int>> and List<Struct>
+    let grid: List<List<Int>> = [[1, 2], [3, 4]]
+    let mut gcopy = grid
+    gcopy[0][0] = 999
+    console.print_int(grid[0][0])
+    console.print_int(gcopy[0][0])
+
+    let boxes = [Box { items: [10, 20] }]
+    let mut bcopy = boxes
+    bcopy[0].items[0] = 888
+    console.print_int(boxes[0].items[0])
+    console.print_int(bcopy[0].items[0])
+
+    // 3. Result<Struct, String> & List<List<Float>>
+    match make_box(true) {
+        Ok(b) => console.print_int(b.items[1])
+        Err(e) => console.println("ERR:" + e)
+    }
+
+    let mat: List<List<Float>> = [[1.5, 2.5]]
+    let mut mcopy = mat
+    mcopy[0][0] = 9.5
+    if mat[0][0] > 1.4 && mat[0][0] < 1.6 && mcopy[0][0] > 9.4 {
+        console.println("LIST_FLOAT_DEEP_OK")
+    }
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 {
+		t.Fatalf("Round 2 test failed: code=%d out:\n%s", code, out)
+	}
+	want := strings.Join([]string{
+		"DIV_GUARD_OK",
+		"BOUNDS_GUARD_OK",
+		"OR_GUARD_OK",
+		"1",
+		"999",
+		"10",
+		"888",
+		"8",
+		"LIST_FLOAT_DEEP_OK",
+	}, "\n") + "\n"
+	if out != want {
+		t.Errorf("got:\n%q\nwant:\n%q", out, want)
+	}
+}

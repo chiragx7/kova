@@ -470,12 +470,74 @@ static inline NAME NAME##_clone(const NAME* l) { \
     return out; \
 }
 
+#define KOVA_DEFINE_LIST_DEEP(NAME, ELEM_T, ELEM_CLONE) \
+typedef struct { \
+    ELEM_T* data; \
+    int64_t len; \
+    int64_t cap; \
+} NAME; \
+static inline NAME NAME##_new(void) { \
+    NAME l = { NULL, 0, 0 }; \
+    return l; \
+} \
+static inline void NAME##_push(NAME* l, ELEM_T val) { \
+    if (l->len >= l->cap) { \
+        int64_t new_cap = (l->cap == 0) ? 8 : kova_mul_i64(l->cap, 2); \
+        ELEM_T* new_data = (ELEM_T*)kova_alloc((size_t)new_cap * sizeof(ELEM_T)); \
+        if (l->data && l->len > 0) { \
+            memcpy(new_data, l->data, (size_t)l->len * sizeof(ELEM_T)); \
+        } \
+        l->data = new_data; \
+        l->cap = new_cap; \
+    } \
+    l->data[l->len++] = val; \
+} \
+static inline ELEM_T NAME##_get(const NAME* l, int64_t idx) { \
+    if (idx < 0 || idx >= l->len) { \
+        fprintf(stderr, "KOVA RUNTIME PANIC: list index %lld out of bounds (len=%lld)\n", (long long)idx, (long long)l->len); \
+        kova_arena_free(); \
+        exit(104); \
+    } \
+    return l->data[idx]; \
+} \
+static inline ELEM_T* NAME##_at(NAME* l, int64_t idx) { \
+    if (idx < 0 || idx >= l->len) { \
+        fprintf(stderr, "KOVA RUNTIME PANIC: list index %lld out of bounds (len=%lld)\n", (long long)idx, (long long)l->len); \
+        kova_arena_free(); \
+        exit(104); \
+    } \
+    return &l->data[idx]; \
+} \
+static inline void NAME##_set(NAME* l, int64_t idx, ELEM_T val) { \
+    if (idx < 0 || idx >= l->len) { \
+        fprintf(stderr, "KOVA RUNTIME PANIC: list index %lld out of bounds (len=%lld)\n", (long long)idx, (long long)l->len); \
+        kova_arena_free(); \
+        exit(104); \
+    } \
+    l->data[idx] = val; \
+} \
+static inline int64_t NAME##_len(const NAME* l) { \
+    return l->len; \
+} \
+static inline NAME NAME##_clone(const NAME* l) { \
+    NAME out = { NULL, l->len, l->len }; \
+    if (l->len > 0) { \
+        out.data = (ELEM_T*)kova_alloc((size_t)l->len * sizeof(ELEM_T)); \
+        for (int64_t i = 0; i < l->len; i++) { \
+            out.data[i] = ELEM_CLONE(&l->data[i]); \
+        } \
+    } \
+    return out; \
+}
+
 KOVA_DEFINE_LIST(KovaListInt, int64_t)
 KOVA_DEFINE_LIST(KovaListFloat, double)
 KOVA_DEFINE_LIST(KovaListBool, bool)
 KOVA_DEFINE_LIST(KovaListStr, const char*)
-KOVA_DEFINE_LIST(KovaListListInt, KovaListInt)
-KOVA_DEFINE_LIST(KovaListListStr, KovaListStr)
+KOVA_DEFINE_LIST_DEEP(KovaListListInt, KovaListInt, KovaListInt_clone)
+KOVA_DEFINE_LIST_DEEP(KovaListListFloat, KovaListFloat, KovaListFloat_clone)
+KOVA_DEFINE_LIST_DEEP(KovaListListBool, KovaListBool, KovaListBool_clone)
+KOVA_DEFINE_LIST_DEEP(KovaListListStr, KovaListStr, KovaListStr_clone)
 
 /* --- Built-in Option & Result Types --- */
 typedef struct { bool is_some; int64_t value; } KovaOptionInt;
@@ -1763,6 +1825,12 @@ func (g *cgen) cType(t types.Type) string {
 		if tt.Ok.Equals(types.Float) {
 			return "KovaResultFloat"
 		}
+		if st, ok := tt.Ok.(*types.StructType); ok {
+			return "KovaResult_" + structSymbol(g.curPkg.Name, st.Name)
+		}
+		if et, ok := tt.Ok.(*types.EnumType); ok {
+			return "KovaResult_" + enumSymbol(g.curPkg.Name, et.Name)
+		}
 		if _, ok := tt.Ok.(*types.MapType); ok {
 			return "KovaResultMapStrStr"
 		}
@@ -1791,6 +1859,12 @@ func (g *cgen) listTypeName(elem types.Type) string {
 	case *types.ListType:
 		if t.Elem.Equals(types.String) {
 			return "KovaListListStr"
+		}
+		if t.Elem.Equals(types.Float) {
+			return "KovaListListFloat"
+		}
+		if t.Elem.Equals(types.Bool) {
+			return "KovaListListBool"
 		}
 		return "KovaListListInt"
 	}
@@ -1883,6 +1957,7 @@ func (g *cgen) emitEnumDef(ed *ast.EnumDecl) {
 	}
 	fmt.Fprintf(&g.buf, "} %s;\n", sym)
 	fmt.Fprintf(&g.buf, "typedef struct { bool is_some; %s value; } KovaOption_%s;\n", sym, sym)
+	fmt.Fprintf(&g.buf, "typedef struct { bool is_ok; %s ok; const char* err; } KovaResult_%s;\n", sym, sym)
 	fmt.Fprintf(&g.buf, "KOVA_DEFINE_LIST(KovaList_%s, %s)\n\n", sym, sym)
 }
 
@@ -1894,7 +1969,8 @@ func (g *cgen) emitStructTypedef(sd *ast.StructDecl) {
 		fmt.Fprintf(&g.buf, "    %s kf_%s;\n", g.cType(st.Fields[fname]), fname)
 	}
 	fmt.Fprintf(&g.buf, "} %s;\n", sym)
-	fmt.Fprintf(&g.buf, "typedef struct { bool is_some; %s value; } KovaOption_%s;\n\n", sym, sym)
+	fmt.Fprintf(&g.buf, "typedef struct { bool is_some; %s value; } KovaOption_%s;\n", sym, sym)
+	fmt.Fprintf(&g.buf, "typedef struct { bool is_ok; %s ok; const char* err; } KovaResult_%s;\n\n", sym, sym)
 }
 
 func (g *cgen) emitStructCloneProto(sd *ast.StructDecl) {
@@ -1920,7 +1996,7 @@ func (g *cgen) emitStructCloneAndList(sd *ast.StructDecl) {
 		}
 	}
 	fmt.Fprintf(&g.buf, "    return out;\n}\n")
-	fmt.Fprintf(&g.buf, "KOVA_DEFINE_LIST(KovaList_%s, %s)\n\n", sym, sym)
+	fmt.Fprintf(&g.buf, "KOVA_DEFINE_LIST_DEEP(KovaList_%s, %s, %s_clone)\n\n", sym, sym, sym)
 }
 
 func (g *cgen) emitFnSignature(fn *ast.FnDecl) {
@@ -2513,17 +2589,29 @@ func (g *cgen) emitExpr(expr ast.Expr) (string, error) {
 		return fmt.Sprintf("(!(%s))", op), nil
 
 	case *ast.BinaryExpr:
-		// Short-circuiting && and || already guarantee left-to-right order in C
+		// CRITICAL FIX (Round 2): True short-circuiting for && and || using control flow
+		// so side-effects/temps/bounds-checks on RHS NEVER execute when LHS short-circuits!
 		if e.Op == lexer.AND || e.Op == lexer.OR {
 			l, err := g.emitExpr(e.Left)
 			if err != nil {
 				return "", err
 			}
+			scTmp := g.nextTmp("sc")
+			g.line("bool %s = %s;", scTmp, l)
+			if e.Op == lexer.AND {
+				g.line("if (%s) {", scTmp)
+			} else {
+				g.line("if (!%s) {", scTmp)
+			}
+			g.indent++
 			r, err := g.emitExpr(e.Right)
 			if err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("((%s) %s (%s))", l, e.Op.String(), r), nil
+			g.line("%s = %s;", scTmp, r)
+			g.indent--
+			g.line("}")
+			return scTmp, nil
 		}
 		// H1 fix: evaluate left then right into temporaries to guarantee strict left-to-right order!
 		lt := g.info.ExprTypes[e.Left]

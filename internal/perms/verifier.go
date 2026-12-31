@@ -280,8 +280,30 @@ func (v *verifier) checkExpr(expr ast.Expr, fnName string, granted []PermSpec, l
 			}
 		}
 	case *ast.CallExpr:
+		// Walk every argument first
 		for _, arg := range e.Args {
 			v.checkExpr(arg, fnName, granted, locals)
+		}
+		// CRITICAL FIX (Round 2): ALWAYS walk nested callee receivers (e.g. `vault.peek().get("k")`!)
+		// Only skip walking the direct bare module/function identifier being called directly,
+		// because direct calls are verified by checkCallPermissions below (and must not trigger E404 aliasing).
+		switch callee := e.Callee.(type) {
+		case *ast.Ident:
+			// Direct call `foo(...)` — checked by checkCallPermissions
+		case *ast.FieldExpr:
+			if id, ok := callee.Object.(*ast.Ident); ok && !locals[id.Name] {
+				_, isDep := v.depFnPerms[id.Name]
+				if isDep || isPrivilegedModule(id.Name) {
+					// Direct module/package call `vault.peek()` or `env.get(...)` — checked by checkCallPermissions
+				} else {
+					v.checkExpr(callee.Object, fnName, granted, locals)
+				}
+			} else {
+				// Chained call receiver like `vault.peek().get("k")` or `arr[0].method()` — MUST walk!
+				v.checkExpr(callee.Object, fnName, granted, locals)
+			}
+		default:
+			v.checkExpr(e.Callee, fnName, granted, locals)
 		}
 		v.checkCallPermissions(e, fnName, granted)
 	}

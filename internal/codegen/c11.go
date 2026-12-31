@@ -1444,10 +1444,11 @@ static inline bool kova_header_line_matches(const char* headers, size_t hlen, co
     return false;
 }
 
-static inline const char* kova_decode_chunked(const char* raw, size_t raw_len, bool* ok_out) {
+static inline const char* kova_decode_chunked(const char* raw, size_t raw_len, bool* ok_out, size_t* decoded_len_out) {
     char* out = (char*)kova_alloc(raw_len + 1);
     size_t out_len = 0;
     size_t pos = 0;
+    if (decoded_len_out) *decoded_len_out = 0;
     while (pos < raw_len) {
         size_t line_end = pos;
         while (line_end + 1 < raw_len && !(raw[line_end] == '\r' && raw[line_end + 1] == '\n')) {
@@ -1495,6 +1496,7 @@ static inline const char* kova_decode_chunked(const char* raw, size_t raw_len, b
         pos = line_end + 2;
         if (chunk_sz == 0) {
             out[out_len] = '\0';
+            if (decoded_len_out) *decoded_len_out = out_len;
             *ok_out = true;
             return out;
         }
@@ -1556,11 +1558,25 @@ static inline KovaResultStr kova_net_request_guarded(
         return r;
     }
 
+    /* Round 3 fix: enforce a total monotonic request deadline (blocks slow-loris hangs) */
+    long total_timeout_sec = 15;
+    const char* env_to = getenv("KOVA_NET_TIMEOUT_SEC");
+    if (env_to && env_to[0] != '\0') {
+        long parsed_to = atol(env_to);
+        if (parsed_to > 0 && parsed_to <= 300) {
+            total_timeout_sec = parsed_to;
+        }
+    }
+    struct timespec ts_now;
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    double deadline = (double)ts_now.tv_sec + (double)ts_now.tv_nsec / 1e9 + (double)total_timeout_sec;
+    long sock_to_sec = total_timeout_sec < 5 ? total_timeout_sec : 5;
+
     int fd = -1;
     for (struct addrinfo* p = res; p != NULL; p = p->ai_next) {
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
-        struct timeval tv = { 5, 0 };
+        struct timeval tv = { sock_to_sec, 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
@@ -1650,6 +1666,13 @@ static inline KovaResultStr kova_net_request_guarded(
 
     ssize_t sent_total = 0;
     while (sent_total < (ssize_t)req_len) {
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+        if ((double)ts_now.tv_sec + (double)ts_now.tv_nsec / 1e9 >= deadline) {
+            if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(ssl_ctx); }
+            close(fd);
+            KovaResultStr r = { false, "", "network error: total request timeout exceeded" };
+            return r;
+        }
         ssize_t n = is_tls
             ? (ssize_t)SSL_write(ssl, req + sent_total, (int)((ssize_t)req_len - sent_total))
             : send(fd, req + sent_total, (size_t)((ssize_t)req_len - sent_total), 0);
@@ -1662,12 +1685,19 @@ static inline KovaResultStr kova_net_request_guarded(
         sent_total += n;
     }
 
-    /* Read response with 4MB safety cap (prevents OOM DoS) */
+    /* Read response with 4MB safety cap (prevents OOM DoS) and total deadline */
     const size_t max_resp = 4 * 1024 * 1024;
     size_t cap = 4096;
     size_t len = 0;
     char* buf = (char*)kova_alloc(cap);
     for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+        if ((double)ts_now.tv_sec + (double)ts_now.tv_nsec / 1e9 >= deadline) {
+            if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(ssl_ctx); }
+            close(fd);
+            KovaResultStr r = { false, "", "network error: total request timeout exceeded" };
+            return r;
+        }
         if (len + 1024 >= cap) {
             if (cap * 2 > max_resp) {
                 if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(ssl_ctx); }
@@ -1742,9 +1772,14 @@ static inline KovaResultStr kova_net_request_guarded(
         }
         if (is_chunked) {
             bool dec_ok = false;
-            const char* decoded = kova_decode_chunked(resp_body, resp_body_len, &dec_ok);
+            size_t decoded_len = 0;
+            const char* decoded = kova_decode_chunked(resp_body, resp_body_len, &dec_ok, &decoded_len);
             if (!dec_ok) {
                 KovaResultStr r = { false, "", "network error: malformed chunked HTTP body" };
+                return r;
+            }
+            if (memchr(decoded, '\0', decoded_len) != NULL) {
+                KovaResultStr r = { false, "", "network error: response body contains NUL byte (binary response cannot be read as String)" };
                 return r;
             }
             KovaResultStr r = { true, decoded, "" };
@@ -1766,6 +1801,12 @@ static inline KovaResultStr kova_net_request_guarded(
             KovaResultStr r = { false, "", "network error: truncated HTTP response (shorter than Content-Length)" };
             return r;
         }
+    }
+
+    /* Round 3 fix: reject NUL bytes in HTTP response body instead of silently truncating */
+    if (memchr(resp_body, '\0', resp_body_len) != NULL) {
+        KovaResultStr r = { false, "", "network error: response body contains NUL byte (binary response cannot be read as String)" };
+        return r;
     }
 
     KovaResultStr r = { true, resp_body, "" };
@@ -1791,9 +1832,9 @@ func (g *cgen) cType(t types.Type) string {
 			return "void"
 		}
 	case *types.StructType:
-		return structSymbol(g.curPkg.Name, tt.Name)
+		return structSymbol(tt.Pkg, tt.Name)
 	case *types.EnumType:
-		return enumSymbol(g.curPkg.Name, tt.Name)
+		return enumSymbol(tt.Pkg, tt.Name)
 	case *types.ListType:
 		return g.listTypeName(tt.Elem)
 	case *types.MapType:
@@ -1809,10 +1850,10 @@ func (g *cgen) cType(t types.Type) string {
 			return "KovaOptionBool"
 		}
 		if st, ok := tt.Inner.(*types.StructType); ok {
-			return "KovaOption_" + structSymbol(g.curPkg.Name, st.Name)
+			return "KovaOption_" + structSymbol(st.Pkg, st.Name)
 		}
 		if et, ok := tt.Inner.(*types.EnumType); ok {
-			return "KovaOption_" + enumSymbol(g.curPkg.Name, et.Name)
+			return "KovaOption_" + enumSymbol(et.Pkg, et.Name)
 		}
 		return "KovaOptionStr"
 	case *types.ResultType:
@@ -1826,10 +1867,10 @@ func (g *cgen) cType(t types.Type) string {
 			return "KovaResultFloat"
 		}
 		if st, ok := tt.Ok.(*types.StructType); ok {
-			return "KovaResult_" + structSymbol(g.curPkg.Name, st.Name)
+			return "KovaResult_" + structSymbol(st.Pkg, st.Name)
 		}
 		if et, ok := tt.Ok.(*types.EnumType); ok {
-			return "KovaResult_" + enumSymbol(g.curPkg.Name, et.Name)
+			return "KovaResult_" + enumSymbol(et.Pkg, et.Name)
 		}
 		if _, ok := tt.Ok.(*types.MapType); ok {
 			return "KovaResultMapStrStr"
@@ -1853,9 +1894,9 @@ func (g *cgen) listTypeName(elem types.Type) string {
 			return "KovaListStr"
 		}
 	case *types.StructType:
-		return "KovaList_" + structSymbol(g.curPkg.Name, t.Name)
+		return "KovaList_" + structSymbol(t.Pkg, t.Name)
 	case *types.EnumType:
-		return "KovaList_" + enumSymbol(g.curPkg.Name, t.Name)
+		return "KovaList_" + enumSymbol(t.Pkg, t.Name)
 	case *types.ListType:
 		if t.Elem.Equals(types.String) {
 			return "KovaListListStr"
@@ -1991,7 +2032,7 @@ func (g *cgen) emitStructCloneAndList(sd *ast.StructDecl) {
 		case *types.MapType:
 			fmt.Fprintf(&g.buf, "    out.kf_%s = %s_clone(&s->kf_%s);\n", fname, g.mapTypeName(t), fname)
 		case *types.StructType:
-			fsym := structSymbol(g.curPkg.Name, t.Name)
+			fsym := structSymbol(t.Pkg, t.Name)
 			fmt.Fprintf(&g.buf, "    out.kf_%s = %s_clone(&s->kf_%s);\n", fname, fsym, fname)
 		}
 	}
@@ -2093,38 +2134,23 @@ func (g *cgen) emitFnDef(fn *ast.FnDecl) error {
 func (g *cgen) emitStmt(stmt ast.Stmt) error {
 	switch s := stmt.(type) {
 	case *ast.LetStmt:
-		valExpr, err := g.emitExpr(s.Value)
+		if s.Name == "_" {
+			valExpr, err := g.emitExpr(s.Value)
+			if err != nil {
+				return err
+			}
+			g.line("(void)(%s);", valExpr)
+			return nil
+		}
+		// H3 + Round 3 fix: evaluate RHS (deep-cloned for List/Struct/Map) into a temp BEFORE declaring kv_<name>
+		valExpr, err := g.emitOwnedValue(s.Value)
 		if err != nil {
 			return err
 		}
 		vt := g.info.ExprTypes[s.Value]
 		ct := g.cType(vt)
-		if s.Name == "_" {
-			g.line("(void)(%s);", valExpr)
-			return nil
-		}
-		// H3 fix: evaluate RHS into a temp BEFORE declaring kv_<name> so `let x = x + 1` reads the outer `x`!
 		valTmp := g.nextTmp("let")
 		g.line("%s %s = %s;", ct, valTmp, valExpr)
-		// Enforce true Value Semantics on list, struct, and map variable copies (deep clone — no hidden shared mutable aliasing)
-		if lt, ok := vt.(*types.ListType); ok {
-			if _, isLit := s.Value.(*ast.ListLit); !isLit {
-				g.line("%s kv_%s = %s_clone(&%s);", ct, s.Name, g.listTypeName(lt.Elem), valTmp)
-				return nil
-			}
-		}
-		if st, ok := vt.(*types.StructType); ok {
-			if _, isLit := s.Value.(*ast.StructLit); !isLit {
-				g.line("%s kv_%s = %s_clone(&%s);", ct, s.Name, structSymbol(g.curPkg.Name, st.Name), valTmp)
-				return nil
-			}
-		}
-		if mt, ok := vt.(*types.MapType); ok {
-			if !isMapNewCall(s.Value) {
-				g.line("%s kv_%s = %s_clone(&%s);", ct, s.Name, g.mapTypeName(mt), valTmp)
-				return nil
-			}
-		}
 		g.line("%s kv_%s = %s;", ct, s.Name, valTmp)
 		return nil
 
@@ -2142,7 +2168,12 @@ func (g *cgen) emitStmt(stmt ast.Stmt) error {
 				if err != nil {
 					return err
 				}
-				rhsVal, err := g.emitExpr(s.Value)
+				var rhsVal string
+				if s.Op == lexer.ASSIGN {
+					rhsVal, err = g.emitOwnedValue(s.Value)
+				} else {
+					rhsVal, err = g.emitExpr(s.Value)
+				}
 				if err != nil {
 					return err
 				}
@@ -2183,44 +2214,26 @@ func (g *cgen) emitStmt(stmt ast.Stmt) error {
 			}
 		}
 
-		target, err := g.emitExpr(s.Target)
-		if err != nil {
-			return err
-		}
-		val, err := g.emitExpr(s.Value)
-		if err != nil {
-			return err
-		}
+		// Round 3 fix: resolve arbitrary assignable lvalues (including `l[0].n += 1`, `l[0].a.b = 5`) via pointer temp
 		tt := g.info.ExprTypes[s.Target]
+		lvPtrExpr, err := g.emitLValuePtr(s.Target)
+		if err != nil {
+			return err
+		}
+		lvPtr := g.nextTmp("lv")
+		g.line("%s* %s = %s;", g.cType(tt), lvPtr, lvPtrExpr)
+		var val string
+		if s.Op == lexer.ASSIGN {
+			val, err = g.emitOwnedValue(s.Value)
+		} else {
+			val, err = g.emitExpr(s.Value)
+		}
+		if err != nil {
+			return err
+		}
+		target := "(*" + lvPtr + ")"
 		switch s.Op {
 		case lexer.ASSIGN:
-			if lt, ok := tt.(*types.ListType); ok {
-				if _, isLit := s.Value.(*ast.ListLit); !isLit {
-					tmp := g.nextTmp("src")
-					ln := g.listTypeName(lt.Elem)
-					g.line("%s %s = %s;", ln, tmp, val)
-					g.line("%s = %s_clone(&%s);", target, ln, tmp)
-					return nil
-				}
-			}
-			if st, ok := tt.(*types.StructType); ok {
-				if _, isLit := s.Value.(*ast.StructLit); !isLit {
-					tmp := g.nextTmp("src")
-					sym := structSymbol(g.curPkg.Name, st.Name)
-					g.line("%s %s = %s;", sym, tmp, val)
-					g.line("%s = %s_clone(&%s);", target, sym, tmp)
-					return nil
-				}
-			}
-			if mt, ok := tt.(*types.MapType); ok {
-				if !isMapNewCall(s.Value) {
-					tmp := g.nextTmp("src")
-					mn := g.mapTypeName(mt)
-					g.line("%s %s = %s;", mn, tmp, val)
-					g.line("%s = %s_clone(&%s);", target, mn, tmp)
-					return nil
-				}
-			}
 			g.line("%s = %s;", target, val)
 		case lexer.PLUS_EQ:
 			if tt.Equals(types.Int) {
@@ -2531,7 +2544,7 @@ func (g *cgen) matchArmCond(subjVar string, subjT types.Type, pat ast.Pattern) (
 			}
 			return fmt.Sprintf("!%s.is_ok", subjVar), bind
 		case *types.EnumType:
-			sym := enumSymbol(g.curPkg.Name, st.Name)
+			sym := enumSymbol(st.Pkg, st.Name)
 			payload := st.Variants[pat.Name]
 			var binds []string
 			for i, b := range pat.Bindings {
@@ -2677,7 +2690,7 @@ func (g *cgen) emitExpr(expr ast.Expr) (string, error) {
 	case *ast.FieldExpr:
 		// Unit enum variant: EnumName::Variant
 		if et, ok := g.info.ExprTypes[e.Object].(*types.EnumType); ok {
-			sym := enumSymbol(g.curPkg.Name, et.Name)
+			sym := enumSymbol(et.Pkg, et.Name)
 			return fmt.Sprintf("((%s){ .tag = %s_TAG_%s })", sym, sym, e.Field), nil
 		}
 		obj, err := g.emitExpr(e.Object)
@@ -2695,7 +2708,7 @@ func (g *cgen) emitExpr(expr ast.Expr) (string, error) {
 		tmp := g.nextTmp("list")
 		g.line("%s %s = %s_new();", listName, tmp, listName)
 		for _, el := range e.Elements {
-			ev, err := g.emitExpr(el)
+			ev, err := g.emitOwnedValue(el)
 			if err != nil {
 				return "", err
 			}
@@ -2724,7 +2737,7 @@ func (g *cgen) emitExpr(expr ast.Expr) (string, error) {
 		st := g.info.Structs[e.TypeName]
 		valMap := make(map[string]string)
 		for _, f := range e.Fields {
-			v, err := g.emitExpr(f.Value)
+			v, err := g.emitOwnedValue(f.Value)
 			if err != nil {
 				return "", err
 			}
@@ -2734,7 +2747,7 @@ func (g *cgen) emitExpr(expr ast.Expr) (string, error) {
 		for _, fname := range st.FieldOrder {
 			parts = append(parts, fmt.Sprintf(".kf_%s = %s", fname, valMap[fname]))
 		}
-		return fmt.Sprintf("((%s){ %s })", structSymbol(g.curPkg.Name, e.TypeName), strings.Join(parts, ", ")), nil
+		return fmt.Sprintf("((%s){ %s })", structSymbol(st.Pkg, e.TypeName), strings.Join(parts, ", ")), nil
 
 	case *ast.TryExpr:
 		inner, err := g.emitExpr(e.Expr)
@@ -2806,21 +2819,21 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 	if id, ok := e.Callee.(*ast.Ident); ok {
 		switch id.Name {
 		case "Some":
-			v, err := g.emitExpr(e.Args[0])
+			v, err := g.emitOwnedValue(e.Args[0])
 			if err != nil {
 				return "", err
 			}
 			ct := g.cType(g.info.ExprTypes[e])
 			return fmt.Sprintf("((%s){ .is_some = true, .value = %s })", ct, v), nil
 		case "Ok":
-			v, err := g.emitExpr(e.Args[0])
+			v, err := g.emitOwnedValue(e.Args[0])
 			if err != nil {
 				return "", err
 			}
 			ct := g.cType(g.info.ExprTypes[e])
 			return fmt.Sprintf("((%s){ .is_ok = true, .ok = %s, .err = \"\" })", ct, v), nil
 		case "Err":
-			v, err := g.emitExpr(e.Args[0])
+			v, err := g.emitOwnedValue(e.Args[0])
 			if err != nil {
 				return "", err
 			}
@@ -2839,10 +2852,10 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 
 		// 1. User enum payload variant constructor: EnumName::Variant(arg0, arg1, ...)
 		if et, ok := g.info.ExprTypes[fe.Object].(*types.EnumType); ok {
-			sym := enumSymbol(g.curPkg.Name, et.Name)
+			sym := enumSymbol(et.Pkg, et.Name)
 			var inits []string
 			for i, a := range e.Args {
-				av, err := g.emitExpr(a)
+				av, err := g.emitOwnedValue(a)
 				if err != nil {
 					return "", err
 				}
@@ -2862,7 +2875,7 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 			case "len":
 				return fmt.Sprintf("%s_len(%s)", listName, objPtr), nil
 			case "push":
-				av, err := g.emitExpr(e.Args[0])
+				av, err := g.emitOwnedValue(e.Args[0])
 				if err != nil {
 					return "", err
 				}
@@ -3151,46 +3164,94 @@ func (g *cgen) emitPermScopeArray(kind string) (string, int, bool) {
 	return name, len(scopes), wildcard
 }
 
-func (g *cgen) emitListPtr(expr ast.Expr) (string, error) {
-	if id, ok := expr.(*ast.Ident); ok {
-		if g.ptrVars[id.Name] {
-			return "kv_" + id.Name, nil
-		}
-		return "&kv_" + id.Name, nil
+// emitOwnedValue evaluates expr and deep-clones container/aggregate values (List, Struct, Map)
+// so copying into bindings, structs, lists, .push(), or enums NEVER aliases mutable backing storage.
+func (g *cgen) emitOwnedValue(expr ast.Expr) (string, error) {
+	val, err := g.emitExpr(expr)
+	if err != nil {
+		return "", err
 	}
-	if fe, ok := expr.(*ast.FieldExpr); ok {
-		// H3 fix: support `b[0].n[0] = 5` by taking a mutable pointer to `b[0]` via `_at()`!
-		if idxExpr, ok := fe.Object.(*ast.IndexExpr); ok {
-			if lt, ok := g.info.ExprTypes[idxExpr.Object].(*types.ListType); ok {
-				outerPtr, err := g.emitListPtr(idxExpr.Object)
-				if err != nil {
-					return "", err
-				}
-				idxVal, err := g.emitExpr(idxExpr.Index)
-				if err != nil {
-					return "", err
-				}
-				return fmt.Sprintf("&(%s_at(%s, %s)->kf_%s)", g.listTypeName(lt.Elem), outerPtr, idxVal, fe.Field), nil
-			}
+	vt := g.info.ExprTypes[expr]
+	switch t := vt.(type) {
+	case *types.ListType:
+		if _, isLit := expr.(*ast.ListLit); !isLit {
+			src := g.nextTmp("src")
+			ln := g.listTypeName(t.Elem)
+			g.line("%s %s = %s;", ln, src, val)
+			cloned := g.nextTmp("own")
+			g.line("%s %s = %s_clone(&%s);", ln, cloned, ln, src)
+			return cloned, nil
 		}
-		obj, err := g.emitExpr(fe.Object)
+	case *types.StructType:
+		if _, isLit := expr.(*ast.StructLit); !isLit {
+			src := g.nextTmp("src")
+			sym := structSymbol(t.Pkg, t.Name)
+			g.line("%s %s = %s;", sym, src, val)
+			cloned := g.nextTmp("own")
+			g.line("%s %s = %s_clone(&%s);", sym, cloned, sym, src)
+			return cloned, nil
+		}
+	case *types.MapType:
+		if !isMapNewCall(expr) {
+			src := g.nextTmp("src")
+			mn := g.mapTypeName(t)
+			g.line("%s %s = %s;", mn, src, val)
+			cloned := g.nextTmp("own")
+			g.line("%s %s = %s_clone(&%s);", mn, cloned, mn, src)
+			return cloned, nil
+		}
+	}
+	return val, nil
+}
+
+// emitLValuePtr resolves any assignable lvalue (Ident, FieldExpr, IndexExpr to arbitrary depth)
+// into a C pointer expression, evaluating index sub-expressions once into temporaries.
+func (g *cgen) emitLValuePtr(expr ast.Expr) (string, error) {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if g.ptrVars[e.Name] {
+			return "kv_" + e.Name, nil
+		}
+		return "&kv_" + e.Name, nil
+	case *ast.FieldExpr:
+		objPtr, err := g.emitLValuePtr(e.Object)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("&(%s.kf_%s)", obj, fe.Field), nil
-	}
-	if idxExpr, ok := expr.(*ast.IndexExpr); ok {
-		if lt, ok := g.info.ExprTypes[idxExpr.Object].(*types.ListType); ok {
-			outerPtr, err := g.emitListPtr(idxExpr.Object)
+		return fmt.Sprintf("&((%s)->kf_%s)", objPtr, e.Field), nil
+	case *ast.IndexExpr:
+		if lt, ok := g.info.ExprTypes[e.Object].(*types.ListType); ok {
+			outerPtr, err := g.emitLValuePtr(e.Object)
 			if err != nil {
 				return "", err
 			}
-			idxVal, err := g.emitExpr(idxExpr.Index)
+			idxVal, err := g.emitExpr(e.Index)
 			if err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("%s_at(%s, %s)", g.listTypeName(lt.Elem), outerPtr, idxVal), nil
+			idxTmp := g.nextTmp("idx")
+			g.line("int64_t %s = %s;", idxTmp, idxVal)
+			return fmt.Sprintf("%s_at(%s, %s)", g.listTypeName(lt.Elem), outerPtr, idxTmp), nil
 		}
+	}
+	return "", fmt.Errorf("expression %T is not a valid lvalue", expr)
+}
+
+func isLValueExpr(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return true
+	case *ast.FieldExpr:
+		return isLValueExpr(e.Object)
+	case *ast.IndexExpr:
+		return isLValueExpr(e.Object)
+	}
+	return false
+}
+
+func (g *cgen) emitListPtr(expr ast.Expr) (string, error) {
+	if isLValueExpr(expr) {
+		return g.emitLValuePtr(expr)
 	}
 	v, err := g.emitExpr(expr)
 	if err != nil {
@@ -3203,18 +3264,8 @@ func (g *cgen) emitListPtr(expr ast.Expr) (string, error) {
 }
 
 func (g *cgen) emitMapPtr(expr ast.Expr) (string, error) {
-	if id, ok := expr.(*ast.Ident); ok {
-		if g.ptrVars[id.Name] {
-			return "kv_" + id.Name, nil
-		}
-		return "&kv_" + id.Name, nil
-	}
-	if fe, ok := expr.(*ast.FieldExpr); ok {
-		obj, err := g.emitExpr(fe.Object)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("&(%s.kf_%s)", obj, fe.Field), nil
+	if isLValueExpr(expr) {
+		return g.emitLValuePtr(expr)
 	}
 	v, err := g.emitExpr(expr)
 	if err != nil {

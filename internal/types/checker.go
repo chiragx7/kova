@@ -43,6 +43,7 @@ func (s *scope) lookup(name string) (varEntry, bool) {
 
 // Checker performs static type checking, null-safety verification, and exhaustiveness checking.
 type Checker struct {
+	pkgName     string
 	diags       *diag.Bag
 	info        *Info
 	modules     map[string]*ModuleType
@@ -52,16 +53,22 @@ type Checker struct {
 
 // Check type-checks an AST program and returns resolved type Info.
 func Check(prog *ast.Program, diags *diag.Bag) *Info {
-	return CheckWithModules(prog, nil, diags)
+	return CheckWithPkg("", prog, nil, diags)
 }
 
 // CheckWithModules type-checks a program with optional extra imported modules.
 func CheckWithModules(prog *ast.Program, extraModules map[string]*ModuleType, diags *diag.Bag) *Info {
+	return CheckWithPkg("", prog, extraModules, diags)
+}
+
+// CheckWithPkg type-checks a package (with canonical pkgName) and optional imported modules.
+func CheckWithPkg(pkgName string, prog *ast.Program, extraModules map[string]*ModuleType, diags *diag.Bag) *Info {
 	if diags == nil {
 		diags = &diag.Bag{}
 	}
 	c := &Checker{
-		diags: diags,
+		pkgName: pkgName,
+		diags:   diags,
 		info: &Info{
 			ExprTypes: make(map[ast.Expr]Type),
 			Structs:   make(map[string]*StructType),
@@ -147,13 +154,13 @@ func (c *Checker) checkProgram(prog *ast.Program) {
 				c.diags.Error("E201", "TYPE", fmt.Sprintf("Duplicate struct declaration `%s`.", d.Name), d.Span, "Rename one of the structs.")
 				continue
 			}
-			c.info.Structs[d.Name] = &StructType{Name: d.Name, Fields: make(map[string]Type)}
+			c.info.Structs[d.Name] = &StructType{Pkg: c.pkgName, Name: d.Name, Fields: make(map[string]Type)}
 		case *ast.EnumDecl:
 			if _, exists := c.info.Enums[d.Name]; exists {
 				c.diags.Error("E201", "TYPE", fmt.Sprintf("Duplicate enum declaration `%s`.", d.Name), d.Span, "Rename one of the enums.")
 				continue
 			}
-			c.info.Enums[d.Name] = &EnumType{Name: d.Name, Variants: make(map[string][]Type)}
+			c.info.Enums[d.Name] = &EnumType{Pkg: c.pkgName, Name: d.Name, Variants: make(map[string][]Type)}
 		}
 	}
 
@@ -381,6 +388,12 @@ func (c *Checker) checkBlock(blk *ast.BlockStmt, parent *scope) bool {
 func (c *Checker) checkStmt(stmt ast.Stmt, sc *scope) bool {
 	switch s := stmt.(type) {
 	case *ast.LetStmt:
+		// Round 3 fix: reject duplicate `let` variable declaration in the SAME block scope (inner block shadowing remains allowed)
+		if s.Name != "_" {
+			if _, exists := sc.vars[s.Name]; exists {
+				c.diags.Error("E202", "TYPE", fmt.Sprintf("Variable `%s` is already declared in this scope.", s.Name), s.Span, "Use a different name or reassign with `let mut`.")
+			}
+		}
 		var expected Type
 		if s.Type != nil {
 			expected = c.resolveType(s.Type)

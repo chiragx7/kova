@@ -654,3 +654,91 @@ fn main() needs console {
 		t.Errorf("got %q, want 33", string(out))
 	}
 }
+
+
+func TestRound3CrossPackageStructAndEnumReturnTypes(t *testing.T) {
+	root := t.TempDir()
+	writeProjectFiles(t, root, map[string]string{
+		"kova.toml": `name = "app"
+permissions = ["console"]
+
+[dependencies]
+models = []
+`,
+		"packages/models/kova.toml": `name = "models"
+permissions = []
+`,
+		"packages/models/lib.kova": `struct User {
+    id: Int,
+    name: String
+}
+
+enum Status {
+    Active,
+    Suspended(String)
+}
+
+pub fn make_user() -> User {
+    return User { id: 7, name: "Ada" }
+}
+
+pub fn check_status(ok: Bool) -> Status {
+    if ok {
+        return Status.Active
+    }
+    return Status.Suspended("expired")
+}
+`,
+		"main.kova": `import models
+
+fn main() needs console {
+    let u = models.make_user()
+    let mut users = [u]
+    users[0].id += 3
+    console.print_int(u.id)
+    console.print_int(users[0].id)
+    console.println(u.name)
+
+    let s1 = models.check_status(true)
+    match s1 {
+        Active => console.println("ACTIVE")
+        Suspended(reason) => console.println("SUSP:" + reason)
+    }
+    let s2 = models.check_status(false)
+    match s2 {
+        Active => console.println("ACTIVE")
+        Suspended(reason) => console.println("SUSP:" + reason)
+    }
+}
+`,
+	})
+
+	var diags diag.Bag
+	bundle := pkgloader.Load(filepath.Join(root, "main.kova"), "", &diags)
+	if diags.HasErrors() {
+		for _, d := range diags.All() {
+			t.Fatalf("unexpected error:\n%s", d.Format(bundle.Sources[d.Span.File]))
+		}
+	}
+	cSrc, err := codegen.GenerateBundleC11(bundle)
+	if err != nil {
+		t.Fatalf("codegen error: %v", err)
+	}
+	cPath := filepath.Join(root, "out.c")
+	binPath := filepath.Join(root, "app")
+	if err := os.WriteFile(cPath, []byte(cSrc), 0644); err != nil {
+		t.Fatalf("write C: %v", err)
+	}
+	cmd := exec.Command("gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-O1", cPath, "-o", binPath, "-lssl", "-lcrypto")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("gcc failed:\n%s", string(out))
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run failed: %v\n%s", err, string(out))
+	}
+	want := "7\n10\nAda\nACTIVE\nSUSP:expired\n"
+	if string(out) != want {
+		t.Errorf("got:\n%s\nwant:\n%s", string(out), want)
+	}
+}

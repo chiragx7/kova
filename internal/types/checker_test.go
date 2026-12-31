@@ -203,3 +203,39 @@ func TestTypeSafetyErrorCases(t *testing.T) {
 		})
 	}
 }
+
+
+func TestRound3DuplicateLetInSameScopeRejected(t *testing.T) {
+	// Duplicate `let` in the same block must be rejected with E202 (not fail later in GCC)
+	dupSrc := `fn main() {
+    let x = 1
+    let x = 2
+}
+`
+	diags := checkSrc(t, dupSrc)
+	if !diags.HasErrors() {
+		t.Fatalf("expected E202 duplicate variable error for duplicate `let x` in same scope")
+	}
+	found := false
+	for _, d := range diags.All() {
+		if d.Code == "E202" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected diagnostic code E202, got: %+v", diags.All())
+	}
+
+	// Shadowing in an inner block must STILL be allowed
+	shadowSrc := `fn main() {
+    let x = 1
+    if true {
+        let x = x + 1
+    }
+}
+`
+	diagsShadow := checkSrc(t, shadowSrc)
+	if diagsShadow.HasErrors() {
+		t.Fatalf("inner-block shadowing should still be allowed, got: %+v", diagsShadow.All())
+	}
+}

@@ -95,9 +95,26 @@ func main() {
 		binPath := outPath
 		if binPath == "" {
 			if cmd == "build" {
-				binPath = strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+				base := filepath.Base(filePath)
+				ext := filepath.Ext(base)
+				if ext == "" {
+					// Never default output name to the same path as an extensionless source file!
+					binPath = base + ".bin"
+				} else {
+					binPath = strings.TrimSuffix(base, ext)
+				}
 			} else {
 				binPath = filepath.Join(tmpDir, "kova_app")
+			}
+		}
+
+		// Hard guard: refuse to overwrite the input source file (even if passed explicitly via -o)
+		if cmd == "build" {
+			absIn, err1 := filepath.Abs(filePath)
+			absOut, err2 := filepath.Abs(binPath)
+			if err1 == nil && err2 == nil && absIn == absOut {
+				fmt.Fprintf(os.Stderr, "Error: refusing to overwrite input source file %q (specify a different output path with -o).\n", filePath)
+				os.Exit(1)
 			}
 		}
 

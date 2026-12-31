@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"kova/internal/diag"
 	"kova/internal/parser"
@@ -2050,5 +2051,171 @@ fn main() needs console {
 	}, "\n") + "\n"
 	if out != want {
 		t.Errorf("got:\n%q\nwant:\n%q", out, want)
+	}
+}
+
+
+func TestRound3CopyLeaksClosedAndLValueAssign(t *testing.T) {
+	// 1. Copy leaks closed: putting an immutable List/Map/Struct into a List literal, Struct literal,
+	// .push(), or Option/Enum wrapper must deep-clone so mutating the container NEVER mutates the original.
+	copySrc := `struct Box {
+    items: List<Int>
+}
+
+struct Item {
+    n: Int
+}
+
+struct Outer {
+    inner: Item
+}
+
+enum Wrap {
+    Items(List<Int>),
+    Empty
+}
+
+fn main() needs console {
+    let a = [1, 2]
+
+    // Leak 1: List inside List literal
+    let mut outer = [a]
+    outer[0][0] = 99
+
+    // Leak 2: List inside Struct literal
+    let mut b = Box { items: a }
+    b.items[0] = 88
+
+    // Leak 3: List pushed via .push()
+    outer.push(a)
+    outer[1][0] = 77
+
+    // Leak 4: List inside Enum payload
+    let mut mut_a = [10, 20]
+    let w = Wrap.Items(mut_a)
+    mut_a[0] = 555
+
+    console.print_int(a[0])
+    console.print_int(outer[0][0])
+    console.print_int(b.items[0])
+    console.print_int(outer[1][0])
+    match w {
+        Items(xs) => console.print_int(xs[0])
+        Empty => console.print_int(-1)
+    }
+
+    // 2. Lvalue compound assignment on indexed struct fields: l[0].n += 1, l[0].inner.n += 5
+    let mut items = [Item { n: 10 }, Item { n: 20 }]
+    items[0].n += 5
+    items[1].n *= 3
+    items[0].n = items[0].n + 1
+    console.print_int(items[0].n)
+    console.print_int(items[1].n)
+
+    let mut nested = [Outer { inner: Item { n: 100 } }]
+    nested[0].inner.n -= 42
+    console.print_int(nested[0].inner.n)
+}
+`
+	out, code := compileAndRun(t, copySrc, nil)
+	want := "1\n99\n88\n77\n10\n16\n60\n58\n"
+	if code != 0 || out != want {
+		t.Fatalf("Round 3 copy-leak / lvalue test failed: code=%d\ngot:\n%s\nwant:\n%s", code, out, want)
+	}
+}
+
+func TestRound3HTTPNulByteAndSlowLorisTimeout(t *testing.T) {
+	// 1. Raw HTTP server returning embedded NUL byte in normal body
+	lnNul, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnNul.Close()
+	go func() {
+		conn, err := lnNul.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 1024)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab\x00cd"))
+	}()
+
+	// 2. Raw HTTP server returning embedded NUL byte in chunked body
+	lnChunkNul, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnChunkNul.Close()
+	go func() {
+		conn, err := lnChunkNul.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 1024)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab\x00cd\r\n0\r\n\r\n"))
+	}()
+
+	// 3. Slow-loris server dripping 1 byte every 250ms (would bypass per-read SO_RCVTIMEO without total deadline)
+	lnSlow, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnSlow.Close()
+	go func() {
+		conn, err := lnSlow.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 1024)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"))
+		for i := 0; i < 20; i++ {
+			time.Sleep(250 * time.Millisecond)
+			if _, err := conn.Write([]byte("x")); err != nil {
+				return
+			}
+		}
+	}()
+
+	src := `fn main()
+    needs net("127.0.0.1")
+    needs console
+{
+    match net.get("http://` + lnNul.Addr().String() + `/") {
+        Ok(v) => console.println("NUL_LEAK:" + v)
+        Err(e) => console.println("NUL_ERR:" + e)
+    }
+    match net.get("http://` + lnChunkNul.Addr().String() + `/") {
+        Ok(v) => console.println("CHUNK_NUL_LEAK:" + v)
+        Err(e) => console.println("CHUNK_NUL_ERR:" + e)
+    }
+    match net.get("http://` + lnSlow.Addr().String() + `/") {
+        Ok(v) => console.println("SLOW_OK:" + v)
+        Err(e) => console.println("SLOW_ERR:" + e)
+    }
+}
+`
+	start := time.Now()
+	out, code := compileAndRun(t, src, []string{"KOVA_NET_TIMEOUT_SEC=1"})
+	elapsed := time.Since(start)
+	if code != 0 {
+		t.Fatalf("HTTP Round 3 test failed: code=%d out=%s", code, out)
+	}
+	if !strings.Contains(out, "NUL_ERR:network error: response body contains NUL byte") {
+		t.Errorf("expected NUL byte rejection for normal response, got:\n%s", out)
+	}
+	if !strings.Contains(out, "CHUNK_NUL_ERR:network error: response body contains NUL byte") {
+		t.Errorf("expected NUL byte rejection for chunked response, got:\n%s", out)
+	}
+	if !strings.Contains(out, "SLOW_ERR:network error: total request timeout exceeded") {
+		t.Errorf("expected slow-loris total timeout error, got:\n%s", out)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("slow-loris timeout took too long: %v", elapsed)
 	}
 }

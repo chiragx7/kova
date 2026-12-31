@@ -254,7 +254,7 @@ func (l *loader) checkAndVerifyPkg(pkgName, filePath, src string, prog *ast.Prog
 		depFnPerms[alias] = fnPerms
 	}
 
-	info := types.CheckWithModules(prog, extraModules, l.diags)
+	info := types.CheckWithPkg(pkgName, prog, extraModules, l.diags)
 	permRes := perms.VerifyWithDeps(prog, manifest, depFnPerms, l.diags)
 
 	pubFns := make(map[string]bool)

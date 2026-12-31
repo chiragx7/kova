@@ -156,6 +156,7 @@ func (r *ResultType) Equals(other Type) bool {
 }
 
 type StructType struct {
+	Pkg        string // canonical package name ("" for root)
 	Name       string
 	Fields     map[string]Type
 	FieldOrder []string
@@ -167,10 +168,11 @@ func (s *StructType) Equals(other Type) bool {
 		return true
 	}
 	o, ok := other.(*StructType)
-	return ok && s.Name == o.Name
+	return ok && s.Pkg == o.Pkg && s.Name == o.Name
 }
 
 type EnumType struct {
+	Pkg          string // canonical package name ("" for root)
 	Name         string
 	Variants     map[string][]Type
 	VariantOrder []string
@@ -182,7 +184,7 @@ func (e *EnumType) Equals(other Type) bool {
 		return true
 	}
 	o, ok := other.(*EnumType)
-	return ok && e.Name == o.Name
+	return ok && e.Pkg == o.Pkg && e.Name == o.Name
 }
 
 type ParamInfo struct {

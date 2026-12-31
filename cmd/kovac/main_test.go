@@ -102,3 +102,53 @@ func TestCLIAuditRunBuildAndErrors(t *testing.T) {
 		t.Fatalf("M11 FAILURE: unknown flag --manifset was silently ignored!\n%s", string(out))
 	}
 }
+
+
+func TestRound3BuildNeverOverwritesSource(t *testing.T) {
+	bin := buildCLI(t)
+	tmp := t.TempDir()
+
+	// 1. Extensionless source file: `kovac build app` must NOT overwrite `app` — writes `app.bin` instead
+	extlessPath := filepath.Join(tmp, "app")
+	src := "fn main() needs console {\n    console.println(\"SAFE_SOURCE\")\n}\n"
+	if err := os.WriteFile(extlessPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.Command(bin, "build", "app")
+	buildCmd.Dir = tmp
+	out, err := buildCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("kovac build on extensionless file failed: %v\n%s", err, string(out))
+	}
+	afterSrc, err := os.ReadFile(extlessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterSrc) != src {
+		t.Fatalf("DATA LOSS: kovac build overwrote extensionless source file!")
+	}
+	binOut, err := exec.Command(extlessPath + ".bin").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(binOut)) != "SAFE_SOURCE" {
+		t.Fatalf("expected app.bin to run and print SAFE_SOURCE, got err=%v out=%q", err, string(binOut))
+	}
+
+	// 2. Explicit `-o <same-file>` must be rejected and leave source file untouched
+	kovaPath := filepath.Join(tmp, "hello.kova")
+	if err := os.WriteFile(kovaPath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command(bin, "build", kovaPath, "-o", kovaPath).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected kovac build -o <same-file> to fail, but it succeeded:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), "refusing to overwrite input source file") {
+		t.Errorf("expected clear overwrite refusal error, got:\n%s", string(out))
+	}
+	afterKova, err := os.ReadFile(kovaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterKova) != src {
+		t.Fatalf("DATA LOSS: kovac build -o <same-file> modified source file!")
+	}
+}

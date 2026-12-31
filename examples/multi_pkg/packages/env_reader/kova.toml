@@ -1,0 +1,2 @@
+name = "env_reader"
+permissions = ["env(APP_ENV)"]

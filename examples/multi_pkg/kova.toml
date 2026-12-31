@@ -1,0 +1,6 @@
+name = "billing_app"
+permissions = ["console", "env(APP_ENV)"]
+
+[dependencies]
+fast_math = []
+env_reader = ["env(APP_ENV)"]

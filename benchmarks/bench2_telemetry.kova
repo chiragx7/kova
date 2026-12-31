@@ -1,0 +1,33 @@
+// Benchmark 2: High-Volume Hash Map Telemetry Aggregator (2,000,000 events, 50,000 buckets)
+fn main() needs console {
+    let mut counts: Map<Int, Int> = Map::new()
+    let mut state = 123456789
+    let mod_val = 2147483647
+    let buckets = 50000
+
+    for i in 0..2000000 {
+        state = (state * 1103515245 + 12345) % mod_val
+        let key = state % buckets
+        let cur = match counts.get(key) {
+            Some(v) => v
+            None => 0
+        }
+        counts.set(key, cur + 1)
+
+        if i % 5 == 0 {
+            let evict_key = (key + 7) % buckets
+            let _ = counts.remove(evict_key)
+        }
+    }
+
+    let mut checksum = 0
+    for k in 0..buckets {
+        match counts.get(k) {
+            Some(v) => { checksum += v * (k + 1) }
+            None => {}
+        }
+    }
+
+    console.print_int(counts.len())
+    console.print_int(checksum)
+}

@@ -1,0 +1,15 @@
+# Compiled binaries
+/kovac
+*.out
+*.exe
+
+# Build / test artifacts
+*.test
+coverage.out
+__pycache__/
+*.pyc
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/

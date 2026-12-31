@@ -1,0 +1,190 @@
+package types
+
+import (
+	"testing"
+
+	"kova/internal/diag"
+	"kova/internal/parser"
+)
+
+func checkSrc(t *testing.T, src string) *diag.Bag {
+	t.Helper()
+	var diags diag.Bag
+	prog := parser.Parse("test.kova", src, &diags)
+	if diags.HasErrors() {
+		for _, d := range diags.All() {
+			t.Fatalf("unexpected parse error:\n%s", d.Format(src))
+		}
+	}
+	Check(prog, &diags)
+	return &diags
+}
+
+func TestValidProgramTypeChecksCleanly(t *testing.T) {
+	src := `struct User {
+    name: String,
+    age: Int
+}
+
+enum Role {
+    Admin,
+    Member(Int)
+}
+
+fn find_user(id: Int) -> Option<User> {
+    if id == 1 {
+        return Some(User { name: "Ada", age: 30 })
+    }
+    return None
+}
+
+fn greet(id: Int) -> Result<String, String>
+    needs env("APP_NAME")
+    needs console
+{
+    let app = env.get("APP_NAME")?
+    let mut count = 0
+    for i in 0..3 {
+        count += i
+    }
+    let role = Role::Member(count)
+    let label = match role {
+        Role::Admin => "admin"
+        Role::Member(n) => "member"
+    }
+    let u = find_user(id)
+    let msg = match u {
+        Some(user) => app + ": " + user.name + " (" + label + ")"
+        None => "not found"
+    }
+    console.println(msg)
+    return Ok(msg)
+}
+`
+	diags := checkSrc(t, src)
+	if diags.HasErrors() {
+		for _, d := range diags.All() {
+			t.Errorf("unexpected type error:\n%s", d.Format(src))
+		}
+	}
+}
+
+func TestTypeSafetyErrorCases(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		code string
+	}{
+		{
+			name: "immutable variable mutation",
+			src:  `fn f() { let x = 1` + "\n" + `x = 2 }`,
+			code: "E207",
+		},
+		{
+			name: "immutable param passed to mut param",
+			src:  `fn inc(mut x: Int) { x += 1 }` + "\n" + `fn f() { let a = 1` + "\n" + `inc(a) }`,
+			code: "E207",
+		},
+		{
+			name: "missing return on else branch",
+			src:  `fn f(b: Bool) -> Int { if b { return 1 } }`,
+			code: "E205",
+		},
+		{
+			name: "non-bool if condition",
+			src:  `fn f() { if 1 { } }`,
+			code: "E211",
+		},
+		{
+			name: "int plus float rejected",
+			src:  `fn f() -> Float { return 1 + 2.5 }`,
+			code: "E216",
+		},
+		{
+			name: "missing struct field",
+			src:  `struct S { a: Int, b: String }` + "\n" + `fn f() -> S { return S { a: 1 } }`,
+			code: "E221",
+		},
+		{
+			name: "non-exhaustive match on Option",
+			src:  `fn f(x: Option<Int>) -> Int { return match x { Some(v) => v } }`,
+			code: "E225",
+		},
+		{
+			name: "non-exhaustive match on Enum",
+			src:  `enum E { A, B }` + "\n" + `fn f(x: E) -> Int { return match x { E::A => 1 } }`,
+			code: "E225",
+		},
+		{
+			name: "try operator in non-Result function",
+			src:  `fn f() -> Int needs env("K") { let v = env.get("K")?` + "\n" + `return 0 }`,
+			code: "E219",
+		},
+		{
+			name: "break outside loop",
+			src:  `fn f() { break }`,
+			code: "E210",
+		},
+		{
+			name: "list element type mismatch",
+			src:  `fn f() { let xs = [1, "two"] }`,
+			code: "E220",
+		},
+		{
+			name: "push on immutable list",
+			src:  `fn f() { let xs = [1, 2]` + "\n" + `xs.push(3) }`,
+			code: "E207",
+		},
+		{
+			name: "equality on payload enum rejected",
+			src:  `enum E { A(Int), B }` + "\n" + `fn f(x: E, y: E) -> Bool { return x == y }`,
+			code: "E216",
+		},
+		{
+			name: "set on immutable map rejected",
+			src:  `fn f() { let m: Map<String, Int> = Map::new()` + "\n" + `m.set("a", 1) }`,
+			code: "E207",
+		},
+		{
+			name: "remove on immutable map rejected",
+			src:  `fn f() { let m: Map<String, Int> = Map::new()` + "\n" + `let _ = m.remove("a") }`,
+			code: "E207",
+		},
+		{
+			name: "unhashable float map key rejected",
+			src:  `fn f() { let m: Map<Float, Int> = Map::new() }`,
+			code: "E203",
+		},
+		{
+			name: "Map::new without type annotation rejected",
+			src:  `fn f() { let m = Map::new() }`,
+			code: "E213",
+		},
+		{
+			name: "unsupported Map value type rejected cleanly",
+			src:  `struct S { x: Int }` + "\n" + `fn f() { let m: Map<String, S> = Map::new() }`,
+			code: "E203",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := checkSrc(t, tc.src)
+			if !diags.HasErrors() {
+				t.Fatalf("expected error %s, got none", tc.code)
+			}
+			found := false
+			for _, d := range diags.All() {
+				if d.Code == tc.code {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("expected error code %s, got:", tc.code)
+				for _, d := range diags.All() {
+					t.Errorf("  %s", d.Format(tc.src))
+				}
+			}
+		})
+	}
+}

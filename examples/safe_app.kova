@@ -1,0 +1,40 @@
+// Safe Kova application demonstrating pure functions + scoped permissions
+
+struct Order {
+    id: Int,
+    amount: Int
+}
+
+// Pure function: zero permissions — provably cannot touch network, files, or env
+fn calculate_total(subtotal: Int, fee: Int) -> Int {
+    return subtotal + fee
+}
+
+fn find_discount(order_id: Int) -> Option<Int> {
+    if order_id == 42 {
+        return Some(15)
+    }
+    return None
+}
+
+fn main()
+    needs env("APP_ENV")
+    needs console
+{
+    let order = Order { id: 42, amount: 100 }
+    let discount = match find_discount(order.id) {
+        Some(d) => d
+        None => 0
+    }
+    let final_total = calculate_total(order.amount - discount, 5)
+
+    console.println("=== Kova Zero-Trust Native App ===")
+    console.print("Final total: ")
+    console.print_int(final_total)
+
+    let env_res = env.get("APP_ENV")
+    match env_res {
+        Ok(val) => console.println("Running in environment: " + val)
+        Err(msg) => console.println("APP_ENV not set: " + msg)
+    }
+}

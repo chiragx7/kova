@@ -1,0 +1,8 @@
+// Private helper — hidden from importers
+fn calc_percent(amount: Int, pct: Int) -> Int {
+    return (amount * pct) / 100
+}
+
+pub fn apply_tax(amount: Int, tax_pct: Int) -> Int {
+    return amount + calc_percent(amount, tax_pct)
+}

@@ -1,0 +1,17 @@
+import fast_math
+import env_reader as cfg
+
+fn main()
+    needs env("APP_ENV")
+    needs console
+{
+    let total = fast_math.apply_tax(200, 10)
+    console.print("Total with tax: ")
+    console.print_int(total)
+
+    let env_res = cfg.current_env()
+    match env_res {
+        Ok(v) => console.println("Env: " + v)
+        Err(e) => console.println("Env err: " + e)
+    }
+}

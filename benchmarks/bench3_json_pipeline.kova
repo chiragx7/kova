@@ -1,0 +1,35 @@
+// Benchmark 3: Structured JSON API Pipeline (100,000 encode + decode + validate cycles)
+fn process_event(id: Int) -> Result<Int, String> {
+    let mut payload: Map<String, String> = Map::new()
+    payload.set("service", "  Billing-API  ")
+    payload.set("amount", str.from_int((id % 500) + 1))
+    payload.set("note", "order \"confirmed\"\nseq=" + str.from_int(id))
+
+    let wire = json.encode_map(payload)
+    let parsed = json.decode_object(wire)?
+
+    let svc = match parsed.get("service") {
+        Some(v) => str.to_lower(str.trim(v))
+        None => ""
+    }
+    let amt_s = match parsed.get("amount") {
+        Some(v) => v
+        None => "0"
+    }
+    let amt = str.to_int(amt_s)?
+    if str.starts_with(svc, "billing") {
+        return Ok(amt + svc.len())
+    }
+    return Ok(0)
+}
+
+fn main() needs console {
+    let mut total = 0
+    for i in 0..100000 {
+        match process_event(i) {
+            Ok(v) => { total += v }
+            Err(e) => { console.println("ERR:" + e) }
+        }
+    }
+    console.print_int(total)
+}

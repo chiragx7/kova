@@ -1,0 +1,41 @@
+// Benchmark 4: Mandelbrot Set (1000x1000, max 200 iterations) — pure IEEE-754 Float compute
+fn main() needs console {
+    let size = 1000
+    let max_iter = 200
+    let mut total_iters = 0
+    let mut inside_count = 0
+
+    let mut y = 0
+    let mut cy = -1.5
+    let step = 3.0 / 1000.0
+    while y < size {
+        let mut x = 0
+        let mut cx = -2.0
+        while x < size {
+            let mut zr = 0.0
+            let mut zi = 0.0
+            let mut iter = 0
+            while iter < max_iter {
+                let zr2 = zr * zr
+                let zi2 = zi * zi
+                if zr2 + zi2 > 4.0 {
+                    break
+                }
+                zi = 2.0 * zr * zi + cy
+                zr = zr2 - zi2 + cx
+                iter += 1
+            }
+            total_iters += iter
+            if iter == max_iter {
+                inside_count += 1
+            }
+            cx += step
+            x += 1
+        }
+        cy += step
+        y += 1
+    }
+
+    console.print_int(inside_count)
+    console.print_int(total_iters)
+}

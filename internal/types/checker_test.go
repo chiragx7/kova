@@ -258,3 +258,66 @@ func TestRound3ParamDuplicateAndBodyRedeclarationRejected(t *testing.T) {
 		})
 	}
 }
+
+
+// TestSelfRedTeamCheckerGaps locks in every program found during the self red-team pass that
+// previously passed the type checker and then crashed inside GCC (or compiled into type-confused C).
+func TestSelfRedTeamCheckerGaps(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+		src  string
+	}{
+		{"option_of_list_annotated", "E203", "fn f() -> Option<List<Int>> { return None }\nfn main() {}\n"},
+		{"option_of_list_inferred", "E203", "fn main() { let o = Some([1]) }\n"},
+		{"result_of_list_inferred", "E203", "fn main() { let r = Ok([1]) }\n"},
+		{"result_non_string_err", "E203", "fn f() -> Result<Int, Int> { return Err(5) }\nfn main() {}\n"},
+		{"result_map_str_int", "E203", "fn f() -> Result<Map<String, Int>, String> { return Err(\"x\") }\nfn main() {}\n"},
+		{"list_of_map_inferred", "E203", "fn main() { let mut m: Map<String, Int> = Map::new()\n let xs = [m] }\n"},
+		{"list_of_list_of_struct", "E203", "struct P { x: Int }\nfn main() { let xs = [[P { x: 1 }]] }\n"},
+		{"list_of_option_annotated", "E203", "fn f(xs: List<Option<Int>>) {}\nfn main() {}\n"},
+		{"struct_equality", "E216", "struct P { x: Int }\nfn main() { let a = P { x: 1 }\n let b = P { x: 1 }\n let c = a == b }\n"},
+		{"list_equality", "E216", "fn main() { let a = [1]\n let b = [1]\n let c = a != b }\n"},
+		{"void_equality", "E216", "fn n() {}\nfn main() { let c = n() == n() }\n"},
+		{"let_bind_void", "E206", "fn n() {}\nfn main() { let x = n() }\n"},
+		{"arm_after_wildcard", "E225", "fn main() { let n = 2\n match n { _ => n 2 => n } }\n"},
+		{"arm_after_catch_all_ident", "E225", "fn main() { let n = 2\n match n { x => x 2 => n } }\n"},
+		{"empty_match", "E225", "fn main() { let xs = [1]\n match xs { } }\n"},
+		{"float_match_no_wildcard", "E225", "fn main() { let f = 1.5\n match f { } }\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := checkSrc(t, tc.src)
+			found := false
+			for _, d := range diags.All() {
+				if d.Code == tc.code {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected %s for %s, got: %+v", tc.code, tc.name, diags.All())
+			}
+		})
+	}
+
+	// Supported combinations must keep type-checking cleanly (no over-restriction)
+	okSrc := `struct P { x: Int }
+enum Role { Admin, Guest }
+fn a() -> Option<P> { return None }
+fn b() -> Result<P, String> { return Err("e") }
+fn c() -> Result<Map<String, String>, String> { return Err("e") }
+fn d() -> Option<String> { return Some("s") }
+fn main() {
+    let grid = [[1, 2], [3, 4]]
+    let names = [["a"], ["b"]]
+    let ps = [P { x: 1 }]
+    let rs = [Role.Admin]
+    let same = Role.Admin == Role.Guest
+    let n = 3
+    match n { 3 => n _ => n }
+}
+`
+	if d := checkSrc(t, okSrc); d.HasErrors() {
+		t.Fatalf("supported type combinations were wrongly rejected: %+v", d.All())
+	}
+}

@@ -2240,3 +2240,31 @@ fn main() needs console {
 		t.Fatalf("mut-param aliasing test failed: code=%d out=%q (want 42\\n999\\n)", code, out)
 	}
 }
+
+
+func TestSelfRedTeamMixedCaseURLScheme(t *testing.T) {
+	// The verifier normalizes scheme case, so the runtime must accept the same URLs (no checker/runtime mismatch)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("pong"))
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	src := `fn main()
+    needs net("127.0.0.1")
+    needs console
+{
+    match net.get("Http://` + addr + `/") {
+        Ok(v) => console.println("A:" + v)
+        Err(e) => console.println("A_ERR:" + e)
+    }
+    match net.get("hTTp://` + addr + `/") {
+        Ok(v) => console.println("B:" + v)
+        Err(e) => console.println("B_ERR:" + e)
+    }
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 || !strings.Contains(out, "A:pong") || !strings.Contains(out, "B:pong") {
+		t.Fatalf("mixed-case scheme handling wrong: code=%d out=%q", code, out)
+	}
+}

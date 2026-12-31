@@ -1289,10 +1289,10 @@ static inline bool kova_parse_http_url(
         return false;
     }
     const char* auth_start = NULL;
-    if (strncmp(raw_url, "http://", 7) == 0 || strncmp(raw_url, "HTTP://", 7) == 0) {
+    if (strncasecmp(raw_url, "http://", 7) == 0) {
         *is_tls_out = false;
         auth_start = raw_url + 7;
-    } else if (strncmp(raw_url, "https://", 8) == 0 || strncmp(raw_url, "HTTPS://", 8) == 0) {
+    } else if (strncasecmp(raw_url, "https://", 8) == 0) {
         *is_tls_out = true;
         auth_start = raw_url + 8;
     } else {

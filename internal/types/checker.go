@@ -310,7 +310,12 @@ func (c *Checker) resolveType(te ast.TypeExpr) Type {
 			c.diags.Error("E203", "TYPE", "`List` requires exactly 1 type argument (e.g. `List<Int>`).", nt.Span, "")
 			return ErrT
 		}
-		return &ListType{Elem: c.resolveType(nt.Args[0])}
+		elem := c.resolveType(nt.Args[0])
+		if !IsError(elem) && !isSupportedListElem(elem) {
+			c.diags.Error("E203", "TYPE", fmt.Sprintf("`List<%s>` is not supported yet (supported elements: primitives, Struct, Enum, or `List<primitive>`).", elem), nt.Span, "")
+			return ErrT
+		}
+		return &ListType{Elem: elem}
 	case "Map":
 		if len(nt.Args) != 2 {
 			c.diags.Error("E203", "TYPE", "`Map` requires exactly 2 type arguments (e.g. `Map<String, Int>`).", nt.Span, "")
@@ -323,7 +328,7 @@ func (c *Checker) resolveType(te ast.TypeExpr) Type {
 			return ErrT
 		}
 		if !IsError(vt) && !vt.Equals(Int) && !vt.Equals(Float) && !vt.Equals(Bool) && !vt.Equals(String) {
-			c.diags.Error("E203", "TYPE", fmt.Sprintf("Map value type `%s` is not supported in v0.6 (use `Int`, `Float`, `Bool`, or `String`).", vt), nt.Args[1].GetSpan(), "")
+			c.diags.Error("E203", "TYPE", fmt.Sprintf("Map value type `%s` is not supported (use `Int`, `Float`, `Bool`, or `String`).", vt), nt.Args[1].GetSpan(), "")
 			return ErrT
 		}
 		return &MapType{Key: kt, Val: vt}
@@ -332,13 +337,28 @@ func (c *Checker) resolveType(te ast.TypeExpr) Type {
 			c.diags.Error("E203", "TYPE", "`Option` requires exactly 1 type argument (e.g. `Option<String>`).", nt.Span, "")
 			return ErrT
 		}
-		return &OptionType{Inner: c.resolveType(nt.Args[0])}
+		inner := c.resolveType(nt.Args[0])
+		if !IsError(inner) && !isSupportedOptionInner(inner) {
+			c.diags.Error("E203", "TYPE", fmt.Sprintf("`Option<%s>` is not supported yet (supported inner types: primitives, Struct, or Enum).", inner), nt.Span, "")
+			return ErrT
+		}
+		return &OptionType{Inner: inner}
 	case "Result":
 		if len(nt.Args) != 2 {
 			c.diags.Error("E203", "TYPE", "`Result` requires exactly 2 type arguments (e.g. `Result<Int, String>`).", nt.Span, "")
 			return ErrT
 		}
-		return &ResultType{Ok: c.resolveType(nt.Args[0]), Err: c.resolveType(nt.Args[1])}
+		okT := c.resolveType(nt.Args[0])
+		errT := c.resolveType(nt.Args[1])
+		if !IsError(okT) && !isSupportedResultOk(okT) {
+			c.diags.Error("E203", "TYPE", fmt.Sprintf("`Result<%s, ...>` is not supported yet (supported Ok types: primitives, Struct, Enum, or `Map<String, String>`).", okT), nt.Span, "")
+			return ErrT
+		}
+		if !IsError(errT) && !errT.Equals(String) {
+			c.diags.Error("E203", "TYPE", fmt.Sprintf("`Result` error type must be `String`, got `%s`.", errT), nt.Args[1].GetSpan(), "Use `Result<T, String>`.")
+			return ErrT
+		}
+		return &ResultType{Ok: okT, Err: errT}
 	default:
 		if st, ok := c.info.Structs[nt.Name]; ok {
 			return st
@@ -424,6 +444,10 @@ func (c *Checker) checkStmt(stmt ast.Stmt, sc *scope) bool {
 				)
 			}
 			finalType = expected
+		}
+		if s.Name != "_" && !IsError(finalType) && finalType.Equals(Void) {
+			c.diags.Error("E206", "TYPE", fmt.Sprintf("Cannot bind `Void` value to variable `%s`.", s.Name), s.Value.GetSpan(), "Call void functions as statements without `let`.")
+			finalType = ErrT
 		}
 		sc.vars[s.Name] = varEntry{typ: finalType, mutable: s.Mutable}
 		return false
@@ -658,15 +682,25 @@ func (c *Checker) evalExpr(expr ast.Expr, sc *scope, expected Type) Type {
 			return ErrT
 		case lexer.EQ, lexer.NEQ:
 			if lt.Equals(rt) {
-				if et, ok := lt.(*EnumType); ok {
-					for _, fields := range et.Variants {
+				switch t := lt.(type) {
+				case *PrimType:
+					if t.Kind == PrimVoid {
+						c.diags.Error("E216", "TYPE", fmt.Sprintf("Cannot compare `Void` values with `%s`.", e.Op), e.Span, "")
+						return ErrT
+					}
+					return Bool
+				case *EnumType:
+					for _, fields := range t.Variants {
 						if len(fields) > 0 {
-							c.diags.Error("E216", "TYPE", fmt.Sprintf("Cannot use `%s` directly on enum `%s` with payload variants.", e.Op, et.Name), e.Span, "Use a `match` expression to inspect enum variants and payloads.")
+							c.diags.Error("E216", "TYPE", fmt.Sprintf("Cannot use `%s` directly on enum `%s` with payload variants.", e.Op, t.Name), e.Span, "Use a `match` expression to inspect enum variants and payloads.")
 							return ErrT
 						}
 					}
+					return Bool
+				default:
+					c.diags.Error("E216", "TYPE", fmt.Sprintf("Cannot use `%s` directly on type `%s`.", e.Op, lt), e.Span, "Compare individual fields or elements, or use a `match` expression.")
+					return ErrT
 				}
-				return Bool
 			}
 			c.diags.Error("E216", "TYPE", fmt.Sprintf("Cannot compare `%s` and `%s` for equality.", lt, rt), e.Span, "")
 			return ErrT
@@ -826,6 +860,10 @@ func (c *Checker) evalExpr(expr ast.Expr, sc *scope, expected Type) Type {
 				c.diags.Error("E220", "TYPE", fmt.Sprintf("List element type mismatch: expected `%s`, got `%s`.", firstT, et), e.Elements[i].GetSpan(), "")
 			}
 		}
+		if !IsError(firstT) && !isSupportedListElem(firstT) {
+			c.diags.Error("E203", "TYPE", fmt.Sprintf("`List<%s>` is not supported yet (supported elements: primitives, Struct, Enum, or `List<primitive>`).", firstT), e.Span, "")
+			return ErrT
+		}
 		return &ListType{Elem: firstT}
 
 	case *ast.StructLit:
@@ -892,6 +930,10 @@ func (c *Checker) checkCall(e *ast.CallExpr, sc *scope, expected Type) Type {
 				innerExp = opt.Inner
 			}
 			vt := c.checkExpr(e.Args[0], sc, innerExp)
+			if !IsError(vt) && !isSupportedOptionInner(vt) {
+				c.diags.Error("E203", "TYPE", fmt.Sprintf("`Option<%s>` is not supported yet (supported inner types: primitives, Struct, or Enum).", vt), e.Span, "")
+				return ErrT
+			}
 			return &OptionType{Inner: vt}
 		case "Ok":
 			if len(e.Args) != 1 {
@@ -904,6 +946,10 @@ func (c *Checker) checkCall(e *ast.CallExpr, sc *scope, expected Type) Type {
 				errExp = res.Err
 			}
 			vt := c.checkExpr(e.Args[0], sc, okExp)
+			if !IsError(vt) && !isSupportedResultOk(vt) {
+				c.diags.Error("E203", "TYPE", fmt.Sprintf("`Result<%s, ...>` is not supported yet (supported Ok types: primitives, Struct, Enum, or `Map<String, String>`).", vt), e.Span, "")
+				return ErrT
+			}
 			if errExp == nil {
 				errExp = String // fallback if not constrained
 			}
@@ -963,12 +1009,20 @@ func (c *Checker) checkMatch(e *ast.MatchExpr, sc *scope, expected Type) Type {
 		return ErrT
 	}
 
+	if len(e.Arms) == 0 {
+		c.diags.Error("E225", "TYPE", "`match` must have at least one arm.", e.Span, "")
+		return ErrT
+	}
+
 	hasWildcard := false
 	covered := make(map[string]bool)
 	var resultT Type
 
 	for i := range e.Arms {
 		arm := &e.Arms[i]
+		if hasWildcard {
+			c.diags.Error("E225", "TYPE", "Unreachable `match` arm after a wildcard or catch-all pattern.", arm.Span, "Move the `_` or catch-all arm to the end.")
+		}
 		armScope := newScope(sc)
 		pat := &arm.Pattern
 
@@ -1084,7 +1138,7 @@ func (c *Checker) checkMatch(e *ast.MatchExpr, sc *scope, expected Type) Type {
 				if !covered["true"] || !covered["false"] {
 					c.diags.Error("E225", "TYPE", "Non-exhaustive `match` on `Bool`.", e.Span, "Cover both `true` and `false`, or add a `_` arm.")
 				}
-			case PrimInt, PrimString:
+			case PrimInt, PrimString, PrimFloat:
 				c.diags.Error("E225", "TYPE", fmt.Sprintf("Non-exhaustive `match` on `%s`.", st), e.Span, "Add a wildcard `_ => ...` arm.")
 			}
 		case *OptionType:
@@ -1101,6 +1155,8 @@ func (c *Checker) checkMatch(e *ast.MatchExpr, sc *scope, expected Type) Type {
 					c.diags.Error("E225", "TYPE", fmt.Sprintf("Non-exhaustive `match` on enum `%s`: missing variant `%s`.", st.Name, v), e.Span, "Handle every variant or add a `_` arm.")
 				}
 			}
+		default:
+			c.diags.Error("E225", "TYPE", fmt.Sprintf("Non-exhaustive `match` on `%s`.", subjT), e.Span, "Add a wildcard `_ => ...` arm.")
 		}
 	}
 
@@ -1108,4 +1164,45 @@ func (c *Checker) checkMatch(e *ast.MatchExpr, sc *scope, expected Type) Type {
 		return Void
 	}
 	return resultT
+}
+
+func isNonVoidPrim(t Type) bool {
+	p, ok := t.(*PrimType)
+	return ok && p.Kind != PrimVoid
+}
+
+// The helpers below mirror exactly which type combinations the C11 backend can generate.
+// Anything else is rejected here with a clear Kova error instead of failing inside GCC.
+func isSupportedListElem(t Type) bool {
+	if isNonVoidPrim(t) {
+		return true
+	}
+	switch tt := t.(type) {
+	case *StructType, *EnumType:
+		return true
+	case *ListType:
+		return isNonVoidPrim(tt.Elem)
+	}
+	return false
+}
+
+func isSupportedOptionInner(t Type) bool {
+	if isNonVoidPrim(t) {
+		return true
+	}
+	switch t.(type) {
+	case *StructType, *EnumType:
+		return true
+	}
+	return false
+}
+
+func isSupportedResultOk(t Type) bool {
+	if isSupportedOptionInner(t) {
+		return true
+	}
+	if mt, ok := t.(*MapType); ok {
+		return mt.Key.Equals(String) && mt.Val.Equals(String)
+	}
+	return false
 }

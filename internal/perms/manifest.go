@@ -196,10 +196,14 @@ func parsePermList(val string, lineNo int) ([]PermSpec, error) {
 		return nil, fmt.Errorf("kova.toml:%d: %w", lineNo, err)
 	}
 	var specs []PermSpec
-	for _, item := range items {
+	for idx, item := range items {
 		item = strings.TrimSpace(item)
 		if item == "" {
-			continue
+			// Allow a single trailing comma (standard TOML), but reject empty middle items like ["a", , "b"]
+			if idx == len(items)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("kova.toml:%d: empty entry in permission list", lineNo)
 		}
 		s, err := unquote(item)
 		if err != nil {

@@ -118,9 +118,12 @@ func main() {
 			}
 		}
 
-		gccArgs := []string{"-std=c11", "-O2", "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-tautological-compare", "-Wno-infinite-recursion"}
+		// Defense in depth: type-confusion warnings (int<->pointer, incompatible pointers, implicit decls,
+		// missing returns) are ALWAYS fatal, so a checker gap can never silently compile into unsafe C.
+		safetyErrs := []string{"-Werror=int-conversion", "-Werror=incompatible-pointer-types", "-Werror=int-to-pointer-cast", "-Werror=pointer-to-int-cast", "-Werror=implicit-function-declaration", "-Werror=return-type"}
+		gccArgs := append([]string{"-std=c11", "-O2", "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-tautological-compare", "-Wno-infinite-recursion"}, safetyErrs...)
 		if sanitize {
-			gccArgs = []string{"-std=c11", "-fsanitize=address,undefined", "-O1", "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-tautological-compare", "-Wno-infinite-recursion"}
+			gccArgs = append([]string{"-std=c11", "-fsanitize=address,undefined", "-O1", "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-tautological-compare", "-Wno-infinite-recursion"}, safetyErrs...)
 		}
 		gccArgs = append(gccArgs, cFile, "-o", binPath, "-lssl", "-lcrypto")
 

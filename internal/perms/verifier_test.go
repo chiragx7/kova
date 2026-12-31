@@ -328,3 +328,21 @@ func TestManifestRobustnessMatrix(t *testing.T) {
 		t.Errorf("unexpected m2 deps: %+v", m2.DepCeilings)
 	}
 }
+
+
+func TestSelfRedTeamPermListEmptyEntries(t *testing.T) {
+	// A single trailing comma is valid TOML and must still parse
+	if m, err := ParseManifest("name = \"app\"\npermissions = [\"console\",]"); err != nil || len(m.Permissions) != 1 {
+		t.Fatalf("trailing comma should parse: m=%+v err=%v", m, err)
+	}
+	// Empty entries in the middle or a leading comma are malformed and must be rejected
+	for _, bad := range []string{
+		"permissions = [\"console\", , \"clock\"]",
+		"permissions = [, \"console\"]",
+		"permissions = [\"console\",,]",
+	} {
+		if _, err := ParseManifest(bad); err == nil {
+			t.Errorf("expected error for malformed list %q", bad)
+		}
+	}
+}

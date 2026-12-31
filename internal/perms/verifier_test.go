@@ -280,3 +280,51 @@ fn b(n: Int) needs console {
 		t.Errorf("expected error for oversized manifest")
 	}
 }
+
+
+func TestManifestRobustnessMatrix(t *testing.T) {
+	// Every case from the adversarial manifest-parser robustness matrix
+	rejectCases := []struct {
+		name string
+		src  string
+	}{
+		{"duplicate_name", "name = \"a\"\nname = \"b\""},
+		{"duplicate_version", "name = \"a\"\nversion = \"1.0\"\nversion = \"2.0\""},
+		{"duplicate_permissions", "name = \"app\"\npermissions = []\npermissions = [\"net(*)\"]"},
+		{"duplicate_dep_key", "[dependencies]\na = []\na = [\"net(*)\"]"},
+		{"repeated_dependencies", "[dependencies]\na = []\n[dependencies]\nb = []"},
+		{"unknown_section_with_permissions", "name = \"app\"\n[unexpected]\npermissions = [\"net(*)\"]"},
+		{"unknown_section_with_name", "[unexpected]\nname = \"app\""},
+		{"array_of_tables_dependencies", "[[dependencies]]\na = []"},
+		{"empty_dep_name", "[dependencies]\n = []"},
+		{"empty_top_key", " = \"app\""},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseManifest(tc.src); err == nil {
+				t.Errorf("expected ParseManifest to reject %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// Escaped quote with comma inside permission scope: permissions = ["fs.read(\"./data,archive\")"]
+	m1, err := ParseManifest("name = \"app\"\npermissions = [\"fs.read(\\\"./data,archive\\\")\", \"console\"]")
+	if err != nil {
+		t.Fatalf("expected escaped-quote comma scope to parse, got err=%v", err)
+	}
+	if len(m1.Permissions) != 2 || m1.Permissions[0].Kind != "fs.read" || m1.Permissions[0].Scope != "./data,archive" {
+		t.Errorf("unexpected parsed perms: %+v", m1.Permissions)
+	}
+
+	// '#' inside quoted scope + escaped quote before inline comment
+	m2, err := ParseManifest("name = \"app\" # comment\npermissions = [\"fs.read(\\\"./dir#1\\\")\"] # trailing comment\n[dependencies] # deps\nfoo = [\"console\",] # trailing comma")
+	if err != nil {
+		t.Fatalf("expected # inside quotes and escaped-quote inline comments to parse, got err=%v", err)
+	}
+	if len(m2.Permissions) != 1 || m2.Permissions[0].Scope != "./dir#1" {
+		t.Errorf("unexpected m2 perms: %+v", m2.Permissions)
+	}
+	if len(m2.DepCeilings["foo"]) != 1 || m2.DepCeilings["foo"][0].Kind != "console" {
+		t.Errorf("unexpected m2 deps: %+v", m2.DepCeilings)
+	}
+}

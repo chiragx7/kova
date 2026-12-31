@@ -2,6 +2,7 @@ package perms
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -79,10 +80,11 @@ func ParseManifest(src string) (*Manifest, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			if !strings.HasSuffix(line, "]") {
+			hdr := stripInlineComment(line)
+			if !strings.HasSuffix(hdr, "]") {
 				return nil, fmt.Errorf("kova.toml:%d: malformed section header %q", lineNo+1, line)
 			}
-			secName := strings.TrimSpace(line[1 : len(line)-1])
+			secName := strings.TrimSpace(hdr[1 : len(hdr)-1])
 			if secName != "dependencies" {
 				return nil, fmt.Errorf("kova.toml:%d: unknown manifest section [%s] (only [dependencies] is allowed)", lineNo+1, secName)
 			}
@@ -98,6 +100,9 @@ func ParseManifest(src string) (*Manifest, error) {
 			return nil, fmt.Errorf("kova.toml:%d: expected `key = value`", lineNo+1)
 		}
 		key := strings.TrimSpace(line[:eq])
+		if key == "" {
+			return nil, fmt.Errorf("kova.toml:%d: empty key before `=`", lineNo+1)
+		}
 		val := stripInlineComment(strings.TrimSpace(line[eq+1:]))
 
 		if section == "dependencies" {
@@ -148,8 +153,19 @@ func splitQuotedCommaList(s string) ([]string, error) {
 	var items []string
 	var cur strings.Builder
 	inQuote := false
+	escaped := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuote {
+			cur.WriteByte(c)
+			escaped = true
+			continue
+		}
 		if c == '"' {
 			inQuote = !inQuote
 			cur.WriteByte(c)
@@ -237,7 +253,16 @@ func ParsePermString(s string) (PermSpec, error) {
 
 func stripInlineComment(s string) string {
 	inQuote := false
+	escaped := false
 	for i := 0; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' && inQuote {
+			escaped = true
+			continue
+		}
 		if s[i] == '"' {
 			inQuote = !inQuote
 		} else if s[i] == '#' && !inQuote {
@@ -252,5 +277,9 @@ func unquote(s string) (string, error) {
 	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
 		return "", fmt.Errorf("expected double-quoted string, got %q", s)
 	}
-	return s[1 : len(s)-1], nil
+	out, err := strconv.Unquote(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid quoted string %q: %w", s, err)
+	}
+	return out, nil
 }

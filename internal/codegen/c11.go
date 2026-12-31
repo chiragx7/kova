@@ -2793,11 +2793,11 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 			case "len":
 				return fmt.Sprintf("%s_len(%s)", mapName, objPtr), nil
 			case "set":
-				kv, err := g.emitExpr(e.Args[0])
+				kv, err := g.emitArgTemp(e.Args[0])
 				if err != nil {
 					return "", err
 				}
-				vv, err := g.emitExpr(e.Args[1])
+				vv, err := g.emitArgTemp(e.Args[1])
 				if err != nil {
 					return "", err
 				}
@@ -2865,11 +2865,11 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 					if len(e.Args) < 2 {
 						return "", fmt.Errorf("str.%s requires 2 arguments", fe.Field)
 					}
-					a0, err := g.emitExpr(e.Args[0])
+					a0, err := g.emitArgTemp(e.Args[0])
 					if err != nil {
 						return "", err
 					}
-					a1, err := g.emitExpr(e.Args[1])
+					a1, err := g.emitArgTemp(e.Args[1])
 					if err != nil {
 						return "", err
 					}
@@ -2908,11 +2908,11 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 					if len(e.Args) < 2 {
 						return "", fmt.Errorf("json.get_string requires 2 arguments")
 					}
-					a0, err := g.emitExpr(e.Args[0])
+					a0, err := g.emitArgTemp(e.Args[0])
 					if err != nil {
 						return "", err
 					}
-					a1, err := g.emitExpr(e.Args[1])
+					a1, err := g.emitArgTemp(e.Args[1])
 					if err != nil {
 						return "", err
 					}
@@ -2944,11 +2944,11 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 					if len(e.Args) < 2 {
 						return "", fmt.Errorf("net.post requires 2 arguments")
 					}
-					u, err := g.emitExpr(e.Args[0])
+					u, err := g.emitArgTemp(e.Args[0])
 					if err != nil {
 						return "", err
 					}
-					b, err := g.emitExpr(e.Args[1])
+					b, err := g.emitArgTemp(e.Args[1])
 					if err != nil {
 						return "", err
 					}
@@ -2971,11 +2971,11 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 					if len(e.Args) < 2 {
 						return "", fmt.Errorf("fs.write requires 2 arguments")
 					}
-					p, err := g.emitExpr(e.Args[0])
+					p, err := g.emitArgTemp(e.Args[0])
 					if err != nil {
 						return "", err
 					}
-					d, err := g.emitExpr(e.Args[1])
+					d, err := g.emitArgTemp(e.Args[1])
 					if err != nil {
 						return "", err
 					}
@@ -2997,6 +2997,19 @@ func (g *cgen) emitCall(e *ast.CallExpr) (string, error) {
 	}
 
 	return "", fmt.Errorf("unsupported call target in v0.1 codegen")
+}
+
+func (g *cgen) emitArgTemp(a ast.Expr) (string, error) {
+	ae, err := g.emitExpr(a)
+	if err != nil {
+		return "", err
+	}
+	if at := g.info.ExprTypes[a]; at != nil && !at.Equals(types.Void) {
+		tmp := g.nextTmp("arg")
+		g.line("%s %s = %s;", g.cType(at), tmp, ae)
+		return tmp, nil
+	}
+	return ae, nil
 }
 
 func (g *cgen) emitCallArgs(rawArgs []ast.Expr, sig *types.FnType) ([]string, error) {

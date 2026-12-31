@@ -2,6 +2,8 @@ package types
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"kova/internal/ast"
 	"kova/internal/diag"
@@ -528,6 +530,11 @@ func (c *Checker) checkExpr(expr ast.Expr, sc *scope, expected Type) Type {
 func (c *Checker) evalExpr(expr ast.Expr, sc *scope, expected Type) Type {
 	switch e := expr.(type) {
 	case *ast.IntLit:
+		raw := strings.ReplaceAll(e.Raw, "_", "")
+		if _, err := strconv.ParseInt(raw, 0, 64); err != nil {
+			c.diags.Error("E226", "TYPE", fmt.Sprintf("Integer literal `%s` is out of 64-bit signed range.", e.Raw), e.Span, "Signed 64-bit integers range from -9223372036854775808 to 9223372036854775807.")
+			return ErrT
+		}
 		return Int
 	case *ast.FloatLit:
 		return Float
@@ -559,6 +566,13 @@ func (c *Checker) evalExpr(expr ast.Expr, sc *scope, expected Type) Type {
 		return ErrT
 
 	case *ast.UnaryExpr:
+		// Allow -9223372036854775808 (INT64_MIN) without triggering E226 on the positive magnitude
+		if e.Op == lexer.MINUS {
+			if il, ok := e.Operand.(*ast.IntLit); ok && strings.ReplaceAll(il.Raw, "_", "") == "9223372036854775808" {
+				c.info.ExprTypes[il] = Int
+				return Int
+			}
+		}
 		opT := c.checkExpr(e.Operand, sc, nil)
 		switch e.Op {
 		case lexer.MINUS:

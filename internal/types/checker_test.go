@@ -175,6 +175,11 @@ func TestTypeSafetyErrorCases(t *testing.T) {
 			src:  `struct N { next: N }` + "\n" + `fn f() {}`,
 			code: "E227",
 		},
+		{
+			name: "H2: integer literal exceeding 64-bit range rejected with E226",
+			src:  `fn f() { let x = 99999999999999999999 }`,
+			code: "E226",
+		},
 	}
 
 	for _, tc := range cases {

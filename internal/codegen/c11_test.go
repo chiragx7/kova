@@ -1935,3 +1935,32 @@ fn main() needs console {
 		}
 	}
 }
+
+func TestE2EM7FIFODoesNotHangAndH1BuiltinArgOrder(t *testing.T) {
+	tmpDir := t.TempDir()
+	fifoPath := filepath.Join(tmpDir, "pipe.fifo")
+	if err := exec.Command("mkfifo", fifoPath).Run(); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+
+	src := `fn p(s: String) -> String needs console {
+    console.println(s)
+    return s
+}
+
+fn main() needs console needs fs.read("` + tmpDir + `") {
+    // H1 on multi-arg built-in: str.contains(p("FIRST"), p("SECOND")) must print FIRST then SECOND
+    let _ = str.contains(p("FIRST"), p("SECOND"))
+
+    // M7: reading a FIFO must return Err immediately without hanging!
+    match fs.read("` + fifoPath + `") {
+        Ok(v) => console.println("FIFO_FAIL")
+        Err(e) => console.println("FIFO_REJECTED")
+    }
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 || out != "FIRST\nSECOND\nFIFO_REJECTED\n" {
+		t.Fatalf("M7/H1-builtin test failed: code=%d out=%q", code, out)
+	}
+}

@@ -358,11 +358,24 @@ func (c *Checker) checkFn(fn *ast.FnDecl) {
 	}
 	c.curFnReturn = sig.Return
 	sc := newScope(nil)
-	for _, p := range sig.Params {
+	for i, p := range sig.Params {
+		if _, exists := sc.vars[p.Name]; exists {
+			span := fn.Span
+			if i < len(fn.Params) {
+				span = fn.Params[i].Span
+			}
+			c.diags.Error("E202", "TYPE", fmt.Sprintf("Duplicate parameter `%s` in function `%s`.", p.Name, fn.Name), span, "Each parameter must have a unique name.")
+		}
 		sc.vars[p.Name] = varEntry{typ: p.Type, mutable: p.Mutable}
 	}
 
-	returns := c.checkBlock(fn.Body, sc)
+	// Check function body in the same scope as parameters (matching C11 function-block scope)
+	returns := false
+	for _, stmt := range fn.Body.Stmts {
+		if c.checkStmt(stmt, sc) {
+			returns = true
+		}
+	}
 	if !sig.Return.Equals(Void) && !IsError(sig.Return) && !returns {
 		c.diags.Error(
 			"E205",

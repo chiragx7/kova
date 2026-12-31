@@ -2219,3 +2219,24 @@ func TestRound3HTTPNulByteAndSlowLorisTimeout(t *testing.T) {
 		t.Errorf("slow-loris timeout took too long: %v", elapsed)
 	}
 }
+
+
+func TestRound3MutParamAliasingClosed(t *testing.T) {
+	// Passing the same list as both a non-mut param and a mut param must NOT alias
+	src := `fn mutate_and_read(x: List<Int>, mut y: List<Int>) -> Int {
+    y[0] = 999
+    return x[0]
+}
+
+fn main() needs console {
+    let mut a = [42, 7]
+    let seen = mutate_and_read(a, a)
+    console.print_int(seen)
+    console.print_int(a[0])
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 || out != "42\n999\n" {
+		t.Fatalf("mut-param aliasing test failed: code=%d out=%q (want 42\\n999\\n)", code, out)
+	}
+}

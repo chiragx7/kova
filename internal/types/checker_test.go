@@ -239,3 +239,22 @@ func TestRound3DuplicateLetInSameScopeRejected(t *testing.T) {
 		t.Fatalf("inner-block shadowing should still be allowed, got: %+v", diagsShadow.All())
 	}
 }
+
+
+func TestRound3ParamDuplicateAndBodyRedeclarationRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"duplicate_param", "fn f(x: Int, x: Int) -> Int { return x }\nfn main() {}\n"},
+		{"redeclare_param_in_body", "fn f(x: Int) -> Int { let x = 2\n return x }\nfn main() {}\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := checkSrc(t, tc.src)
+			if !diags.HasErrors() {
+				t.Fatalf("expected E202 error for %s", tc.name)
+			}
+		})
+	}
+}

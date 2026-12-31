@@ -3114,6 +3114,15 @@ func (g *cgen) emitArgTemp(a ast.Expr) (string, error) {
 }
 
 func (g *cgen) emitCallArgs(rawArgs []ast.Expr, sig *types.FnType) ([]string, error) {
+	hasMutParam := false
+	if sig != nil {
+		for _, p := range sig.Params {
+			if p.Mutable {
+				hasMutParam = true
+				break
+			}
+		}
+	}
 	var args []string
 	for i, a := range rawArgs {
 		if sig != nil && i < len(sig.Params) && sig.Params[i].Mutable {
@@ -3126,7 +3135,13 @@ func (g *cgen) emitCallArgs(rawArgs []ast.Expr, sig *types.FnType) ([]string, er
 				continue
 			}
 		}
-		ae, err := g.emitExpr(a)
+		var ae string
+		var err error
+		if hasMutParam {
+			ae, err = g.emitOwnedValue(a)
+		} else {
+			ae, err = g.emitExpr(a)
+		}
 		if err != nil {
 			return nil, err
 		}

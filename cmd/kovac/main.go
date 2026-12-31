@@ -27,17 +27,25 @@ func main() {
 	for i := 3; i < len(os.Args); i++ {
 		switch os.Args[i] {
 		case "--manifest":
-			if i+1 < len(os.Args) {
-				i++
-				manifestPath = os.Args[i]
+			if i+1 >= len(os.Args) {
+				fmt.Fprintln(os.Stderr, "Error: --manifest requires a file path argument")
+				os.Exit(1)
 			}
+			i++
+			manifestPath = os.Args[i]
 		case "-o":
-			if i+1 < len(os.Args) {
-				i++
-				outPath = os.Args[i]
+			if i+1 >= len(os.Args) {
+				fmt.Fprintln(os.Stderr, "Error: -o requires an output path argument")
+				os.Exit(1)
 			}
+			i++
+			outPath = os.Args[i]
 		case "--sanitize":
 			sanitize = true
+		default:
+			fmt.Fprintf(os.Stderr, "Error: unknown argument or flag %q\n", os.Args[i])
+			printUsage()
+			os.Exit(1)
 		}
 	}
 
@@ -61,6 +69,10 @@ func main() {
 		return
 
 	case "build", "run":
+		if bundle.Root.TypeInfo.Functions["main"] == nil {
+			fmt.Fprintf(os.Stderr, "ERROR in %s: missing entry point `fn main()`.\n", filePath)
+			os.Exit(1)
+		}
 		cSrc, err := codegen.GenerateBundleC11(bundle)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Codegen error: %v\n", err)
@@ -89,9 +101,9 @@ func main() {
 			}
 		}
 
-		gccArgs := []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"}
+		gccArgs := []string{"-std=c11", "-O2", "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-tautological-compare", "-Wno-infinite-recursion"}
 		if sanitize {
-			gccArgs = []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-O1"}
+			gccArgs = []string{"-std=c11", "-fsanitize=address,undefined", "-O1", "-Wno-unused-variable", "-Wno-unused-parameter", "-Wno-tautological-compare", "-Wno-infinite-recursion"}
 		}
 		gccArgs = append(gccArgs, cFile, "-o", binPath, "-lssl", "-lcrypto")
 
@@ -150,7 +162,7 @@ func printDiags(diags *diag.Bag, bundle *pkgloader.Bundle) {
 }
 
 func printUsage() {
-	fmt.Println("Kova Compiler (kovac v0.2) — Zero-Trust Native Programming Language")
+	fmt.Println("Kova Compiler (kovac v0.7.1) — Zero-Trust Native Programming Language")
 	fmt.Println("Usage:")
 	fmt.Println("  kovac run   <file.kova> [--manifest kova.toml] [--sanitize]")
 	fmt.Println("  kovac build <file.kova> [-o output] [--manifest kova.toml] [--sanitize]")

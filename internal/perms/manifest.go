@@ -64,6 +64,8 @@ func ParseManifest(src string) (*Manifest, error) {
 	m := &Manifest{
 		DepCeilings: make(map[string][]PermSpec),
 	}
+	seenTop := make(map[string]bool)
+	seenDeps := make(map[string]bool)
 	section := ""
 	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
 	for lineNo, raw := range lines {
@@ -89,6 +91,10 @@ func ParseManifest(src string) (*Manifest, error) {
 		val := stripInlineComment(strings.TrimSpace(line[eq+1:]))
 
 		if section == "dependencies" {
+			if seenDeps[key] {
+				return nil, fmt.Errorf("kova.toml:%d: duplicate dependency entry %q", lineNo+1, key)
+			}
+			seenDeps[key] = true
 			specs, err := parsePermList(val, lineNo+1)
 			if err != nil {
 				return nil, err
@@ -96,6 +102,11 @@ func ParseManifest(src string) (*Manifest, error) {
 			m.DepCeilings[key] = specs
 			continue
 		}
+
+		if seenTop[key] {
+			return nil, fmt.Errorf("kova.toml:%d: duplicate manifest key %q", lineNo+1, key)
+		}
+		seenTop[key] = true
 
 		switch key {
 		case "name":

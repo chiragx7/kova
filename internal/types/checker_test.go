@@ -165,6 +165,16 @@ func TestTypeSafetyErrorCases(t *testing.T) {
 			src:  `struct S { x: Int }` + "\n" + `fn f() { let m: Map<String, S> = Map::new() }`,
 			code: "E203",
 		},
+		{
+			name: "C3: non-exhaustive match with bare unit enum variant rejected",
+			src:  `enum Role { Admin, Guest }` + "\n" + `fn f(r: Role) -> Int { return match r { Admin => 1 } }`,
+			code: "E225",
+		},
+		{
+			name: "H3: self-referencing struct rejected cleanly with E227",
+			src:  `struct N { next: N }` + "\n" + `fn f() {}`,
+			code: "E227",
+		},
 	}
 
 	for _, tc := range cases {

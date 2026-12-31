@@ -209,10 +209,58 @@ func (c *Checker) checkProgram(prog *ast.Program) {
 		}
 	}
 
+	// Pass 1c: Detect infinite-size recursive struct cycles (H3)
+	c.checkStructCycles(prog)
+
 	// Pass 2: Type-check function bodies
 	for _, decl := range prog.Decls {
 		if fn, ok := decl.(*ast.FnDecl); ok {
 			c.checkFn(fn)
+		}
+	}
+}
+
+func (c *Checker) checkStructCycles(prog *ast.Program) {
+	// 0 = unvisited, 1 = visiting, 2 = done
+	state := make(map[string]int)
+	spans := make(map[string]diag.Span)
+	for _, decl := range prog.Decls {
+		if sd, ok := decl.(*ast.StructDecl); ok {
+			spans[sd.Name] = sd.Span
+		}
+	}
+	var visit func(name string) bool
+	visit = func(name string) bool {
+		if state[name] == 1 {
+			return true
+		}
+		if state[name] == 2 {
+			return false
+		}
+		state[name] = 1
+		if st, ok := c.info.Structs[name]; ok {
+			for _, fname := range st.FieldOrder {
+				if ft, ok := st.Fields[fname].(*StructType); ok {
+					if visit(ft.Name) {
+						c.diags.Error(
+							"E227",
+							"TYPE",
+							fmt.Sprintf("Recursive struct `%s` has infinite size (contains `%s` directly by value).", name, ft.Name),
+							spans[name],
+							"Break the direct value cycle between structs.",
+						)
+						state[name] = 2
+						return false
+					}
+				}
+			}
+		}
+		state[name] = 2
+		return false
+	}
+	for _, decl := range prog.Decls {
+		if sd, ok := decl.(*ast.StructDecl); ok {
+			visit(sd.Name)
 		}
 	}
 }
@@ -879,9 +927,10 @@ func (c *Checker) checkMatch(e *ast.MatchExpr, sc *scope, expected Type) Type {
 	covered := make(map[string]bool)
 	var resultT Type
 
-	for _, arm := range e.Arms {
+	for i := range e.Arms {
+		arm := &e.Arms[i]
 		armScope := newScope(sc)
-		pat := arm.Pattern
+		pat := &arm.Pattern
 
 		switch pat.Kind {
 		case "wildcard":
@@ -900,6 +949,17 @@ func (c *Checker) checkMatch(e *ast.MatchExpr, sc *scope, expected Type) Type {
 				c.diags.Error("E223", "TYPE", fmt.Sprintf("String pattern does not match subject type `%s`.", subjT), pat.Span, "")
 			}
 		case "ident":
+			// C3 fix: resolve bare identifier against subject Enum's unit variants BEFORE treating as catch-all binding!
+			if et, ok := subjT.(*EnumType); ok {
+				if payload, exists := et.Variants[pat.Name]; exists {
+					pat.Kind = "variant"
+					if len(payload) != 0 {
+						c.diags.Error("E223", "TYPE", fmt.Sprintf("Variant `%s` expects %d binding(s), got 0.", pat.Name, len(payload)), pat.Span, "")
+					}
+					covered[pat.Name] = true
+					break
+				}
+			}
 			// Bare identifier binds subject (acts as catch-all)
 			armScope.vars[pat.Name] = varEntry{typ: subjT, mutable: false}
 			hasWildcard = true

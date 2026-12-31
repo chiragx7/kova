@@ -3,6 +3,7 @@ package codegen
 import (
 	"encoding/pem"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -53,7 +54,7 @@ func compileAndRun(t *testing.T, src string, envVars []string) (string, int) {
 	}
 
 	// Compile with strict warnings + AddressSanitizer + UndefinedBehaviorSanitizer + OpenSSL
-	cmd := exec.Command("gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-O1", cPath, "-o", binPath, "-lssl", "-lcrypto")
+	cmd := exec.Command("gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-infinite-recursion", "-fsanitize=address,undefined", "-O1", cPath, "-o", binPath, "-lssl", "-lcrypto")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("gcc failed:\n%s\n--- Generated C ---\n%s", string(out), cSrc)
 	}
@@ -1636,5 +1637,301 @@ fn main() needs console {
 	out, code := compileAndRun(t, src, nil)
 	if code != 0 || out != "ERR_PRESERVED_OK\nREWIND_OK\n" {
 		t.Fatalf("scoped arena checkpoint safety test failed: code=%d out=%q", code, out)
+	}
+}
+
+func TestE2EC3BareUnitEnumMatchAndM10LocalShadowing(t *testing.T) {
+	// C3: bare unit enum variants (Admin, Guest) MUST match their exact variants, NOT act as wildcards!
+	// M10: local variable named `log` shadowing a privileged `fn log()` must NOT trigger E404!
+	src := `enum Role {
+    Admin,
+    Guest
+}
+
+fn log(s: String) needs console {
+    console.println(s)
+}
+
+fn main() needs console {
+    let log = 5
+    console.print_int(log)
+
+    let r = Role.Guest
+    match r {
+        Admin => console.println("WRONG_ADMIN")
+        Guest => console.println("RIGHT_GUEST")
+    }
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 || out != "5\nRIGHT_GUEST\n" {
+		t.Fatalf("C3/M10 regression failed: code=%d out=%q", code, out)
+	}
+}
+
+func TestE2EC4ChunkedOverflowM1TruncatedM2FakeHeader(t *testing.T) {
+	// Raw TCP listener to send exact malicious HTTP responses:
+	// 1. C4: chunked size `ffffffffffffffff` (integer overflow attempt -> must NOT reach memcpy under ASan!)
+	// 2. M1: Content-Length: 1000 with only 7 bytes -> must return Err (truncated)
+	// 3. M2: X-Note: transfer-encoding: chunked header on normal response -> must NOT trigger chunked decoding!
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 2048)
+				n, _ := c.Read(buf)
+				req := string(buf[:n])
+				switch {
+				case strings.Contains(req, "GET /c4 "):
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\nffffffffffffffff\r\nxxxx\r\n0\r\n\r\n"))
+				case strings.Contains(req, "GET /m1 "):
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort7!"))
+				case strings.Contains(req, "GET /m2 "):
+					_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nX-Note: transfer-encoding: chunked\r\nContent-Length: 9\r\nConnection: close\r\n\r\nPLAIN_OK!"))
+				}
+			}(conn)
+		}
+	}()
+
+	base := "http://" + ln.Addr().String()
+	src := `fn main() needs net("127.0.0.1") needs console {
+    match net.get("` + base + `/c4") {
+        Ok(v) => console.println("C4_FAIL:" + v)
+        Err(e) => console.println("C4_BLOCKED:" + e)
+    }
+    match net.get("` + base + `/m1") {
+        Ok(v) => console.println("M1_FAIL:" + v)
+        Err(e) => console.println("M1_BLOCKED:" + e)
+    }
+    match net.get("` + base + `/m2") {
+        Ok(v) => console.println("M2_OK:" + v)
+        Err(e) => console.println("M2_FAIL:" + e)
+    }
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 {
+		t.Fatalf("C4/M1/M2 test failed (possible ASan crash!): code=%d out:\n%s", code, out)
+	}
+	for _, want := range []string{
+		"C4_BLOCKED:network error: malformed chunked HTTP body",
+		"M1_BLOCKED:network error: truncated HTTP response",
+		"M2_OK:PLAIN_OK!",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestE2EH1LeftToRightH2TrigraphsMinIntH3CoreTypesH5NulBytes(t *testing.T) {
+	// Write a binary file with an embedded NUL byte to test H5 fs.read rejection
+	tmpDir := t.TempDir()
+	binFile := filepath.Join(tmpDir, "bin.dat")
+	if err := os.WriteFile(binFile, []byte{'a', 'b', 0, 'c', 'd'}, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	src := `// H3: Forward-referenced struct (Outer declared BEFORE Inner)
+struct Outer {
+    inner: Inner
+}
+
+struct Inner {
+    n: List<Int>
+}
+
+fn p(s: String) -> String needs console {
+    console.println(s)
+    return s
+}
+
+fn join3(a: String, b: String, c: String) -> String {
+    return a + b + c
+}
+
+fn maybe_inner(ok: Bool) -> Option<Inner> {
+    if ok {
+        return Some(Inner { n: [7] })
+    }
+    return None
+}
+
+fn calc_float() -> Result<Float, String> {
+    return Ok(2.5)
+}
+
+fn main() needs console needs fs.read("` + tmpDir + `") {
+    // H1: Strict left-to-right operand and argument evaluation
+    console.println(p("A") + p("B"))
+    console.println(join3(p("1"), p("2"), p("3")))
+
+    // H2: C11 trigraph ??/ must NOT be converted to backslash; INT64_MIN compiles cleanly
+    let tri = "??/"
+    console.println("TRI:" + tri)
+    let min_i = -9223372036854775808
+    if min_i < 0 {
+        console.println("MIN_OK")
+    }
+
+    // H3: Option<Struct>, Result<Float, String>, List<List<Int>>, b[0].n[0] = 5, inner-block let x = x + 1
+    match maybe_inner(true) {
+        Some(in_s) => console.print_int(in_s.n[0])
+        None => console.print_int(0)
+    }
+    match calc_float() {
+        Ok(f) => {
+            if f > 2.4 && f < 2.6 {
+                console.println("RES_FLOAT_OK")
+            }
+        }
+        Err(e) => console.println("ERR:" + e)
+    }
+
+    let mut grid: List<List<Int>> = [[1, 2], [3, 4]]
+    grid[1][0] = 99
+    console.print_int(grid[1][0])
+
+    let mut b = [Inner { n: [10, 20] }]
+    b[0].n[0] = 5
+    console.print_int(b[0].n[0])
+
+    let o = Outer { inner: Inner { n: [42] } }
+    console.print_int(o.inner.n[0])
+
+    let x = 10
+    if true {
+        let x = x + 1
+        console.print_int(x)
+    }
+    console.print_int(x)
+
+    // H5: fs.read on file with NUL byte must return Err (no silent truncation!)
+    match fs.read("` + binFile + `") {
+        Ok(v) => console.println("TRUNCATED:" + v)
+        Err(e) => console.println("NUL_REJECTED")
+    }
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 {
+		t.Fatalf("H1/H2/H3/H5 test failed: code=%d out:\n%s", code, out)
+	}
+	want := strings.Join([]string{
+		"A", "B", "AB",
+		"1", "2", "3", "123",
+		"TRI:??/",
+		"MIN_OK",
+		"7",
+		"RES_FLOAT_OK",
+		"99",
+		"5",
+		"42",
+		"11",
+		"10",
+		"NUL_REJECTED",
+	}, "\n") + "\n"
+	if out != want {
+		t.Errorf("got:\n%q\nwant:\n%q", out, want)
+	}
+}
+
+func TestE2EM3ToM9IPv6SingleFileDirProcAndRecursion(t *testing.T) {
+	tmpDir := t.TempDir()
+	singleFile := filepath.Join(tmpDir, "only.txt")
+	if err := os.WriteFile(singleFile, []byte("SINGLE_OK"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(tmpDir, "adir")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. M4 (single-file scope), M6 (reading directory -> clean Err), M8 (/proc/self/environ blocked even with wildcard)
+	fsSrc := `fn read_single() -> Result<String, String> needs fs.read("` + singleFile + `") {
+    return fs.read("` + singleFile + `")
+}
+
+fn read_dir_and_proc() needs fs.read(*) needs console {
+    match fs.read("` + subDir + `") {
+        Ok(v) => console.println("DIR_FAIL:" + v)
+        Err(e) => console.println("DIR_BLOCKED:" + e)
+    }
+    match fs.read("/proc/self/environ") {
+        Ok(v) => console.println("PROC_LEAK:" + v)
+        Err(e) => console.println("PROC_BLOCKED:" + e)
+    }
+}
+
+fn main() needs fs.read(*) needs console {
+    match read_single() {
+        Ok(v) => console.println("SINGLE:" + v)
+        Err(e) => console.println("SINGLE_ERR:" + e)
+    }
+    read_dir_and_proc()
+}
+`
+	out, code := compileAndRun(t, fsSrc, nil)
+	if code != 0 {
+		t.Fatalf("M4/M6/M8 test failed: code=%d out:\n%s", code, out)
+	}
+	for _, want := range []string{
+		"SINGLE:SINGLE_OK",
+		"DIR_BLOCKED:",
+		"PROC_BLOCKED:SECURITY VIOLATION",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output, got:\n%s", want, out)
+		}
+	}
+
+	// 2. M9: Infinite recursion traps cleanly with exit 106 (no stack overflow crash)
+	recSrc := `fn inf(n: Int) -> Int {
+    return inf(n + 1)
+}
+fn main() needs console {
+    console.print_int(inf(0))
+}
+`
+	outRec, codeRec := compileAndRun(t, recSrc, nil)
+	if codeRec != 106 || !strings.Contains(outRec, "maximum recursion depth") {
+		t.Fatalf("M9 recursion guard failed: code=%d out=%q", codeRec, outRec)
+	}
+
+	// 3. M3: IPv6 URL parsing (http://[::1]:8099/) must NOT fail with "invalid port"
+	if ln6, err := net.Listen("tcp6", "[::1]:0"); err == nil {
+		defer ln6.Close()
+		go func() {
+			conn, err := ln6.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			buf := make([]byte, 1024)
+			_, _ = conn.Read(buf)
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nIPV6_OK"))
+		}()
+		ipv6URL := "http://" + ln6.Addr().String() + "/test"
+		v6Src := `fn main() needs net("::1") needs console {
+    match net.get("` + ipv6URL + `") {
+        Ok(v) => console.println(v)
+        Err(e) => console.println("V6_ERR:" + e)
+    }
+}
+`
+		out6, code6 := compileAndRun(t, v6Src, nil)
+		if code6 != 0 || strings.TrimSpace(out6) != "IPV6_OK" {
+			t.Fatalf("M3 IPv6 test failed: code=%d out=%q", code6, out6)
+		}
 	}
 }

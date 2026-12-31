@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/chiragx7/kova/actions/workflows/ci.yml/badge.svg)](https://github.com/chiragx7/kova/actions/workflows/ci.yml)
 ![Target](https://img.shields.io/badge/target-native%20C11%20%2B%20GCC-blue)
-![Status](https://img.shields.io/badge/version-v0.7-brightgreen)
+![Status](https://img.shields.io/badge/version-v0.7.1-brightgreen)
 
 **A fast, simple, natively compiled programming language with built-in zero-trust permissions.**
 

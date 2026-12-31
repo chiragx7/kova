@@ -96,4 +96,9 @@ func TestCLIAuditRunBuildAndErrors(t *testing.T) {
 	if !strings.Contains(string(out), "Total with tax: 220") || !strings.Contains(string(out), "Env: production") {
 		t.Errorf("unexpected multi_pkg output:\n%s", string(out))
 	}
+
+	// 8. M11: unknown CLI flag like --manifset must fail loudly (never silently ignored!)
+	if out, err := exec.Command(bin, "run", filepath.Join(rootDir, "examples", "safe_app.kova"), "--manifset", "foo.toml").CombinedOutput(); err == nil {
+		t.Fatalf("M11 FAILURE: unknown flag --manifset was silently ignored!\n%s", string(out))
+	}
 }

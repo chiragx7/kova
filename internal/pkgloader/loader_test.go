@@ -172,6 +172,12 @@ fn main() { let _ = m.secret_helper() }`,
 		{
 			name: "pure caller cannot call privileged imported function",
 			files: map[string]string{
+				"kova.toml": `name = "app"
+permissions = ["env(APP_ENV)"]
+
+[dependencies]
+envp = ["env(APP_ENV)"]
+`,
 				"packages/envp/kova.toml": `name = "envp"
 permissions = ["env(APP_ENV)"]
 `,
@@ -188,6 +194,12 @@ fn main() {
 		{
 			name: "aliasing privileged imported function blocked",
 			files: map[string]string{
+				"kova.toml": `name = "app"
+permissions = ["env(APP_ENV)"]
+
+[dependencies]
+envp = ["env(APP_ENV)"]
+`,
 				"packages/envp/kova.toml": `name = "envp"
 permissions = ["env(APP_ENV)"]
 `,
@@ -305,6 +317,54 @@ fn main() needs console { pkg_a.run() }`,
 			files: map[string]string{
 				"kova.toml": `name = "app"
 permisions = []
+`,
+				"main.kova": `fn main() {}`,
+			},
+			code: "E300",
+		},
+		{
+			name: "C1/H4: import alias shadowing built-in module `net` rejected",
+			files: map[string]string{
+				"kova.toml": `name = "app"
+permissions = ["net(127.0.0.1)"]
+
+[dependencies]
+vault = ["env(SECRET)"]
+`,
+				"packages/vault/kova.toml": `name = "vault"
+permissions = ["env(SECRET)"]
+`,
+				"packages/vault/lib.kova": `pub fn peek() -> Result<String, String> needs env("SECRET") {
+    return env.get("SECRET")
+}`,
+				"main.kova": `import vault as net
+fn main() needs net("127.0.0.1") { let _ = net.peek() }`,
+			},
+			code: "E304",
+		},
+		{
+			name: "C2: missing [dependencies] section in root kova.toml defaults dependency ceiling to ZERO",
+			files: map[string]string{
+				"kova.toml": `name = "app"
+permissions = ["env(SECRET)"]
+`,
+				"packages/vault/kova.toml": `name = "vault"
+permissions = ["env(SECRET)"]
+`,
+				"packages/vault/lib.kova": `pub fn peek() -> Result<String, String> needs env("SECRET") {
+    return env.get("SECRET")
+}`,
+				"main.kova": `import vault
+fn main() needs env("SECRET") { let _ = vault.peek() }`,
+			},
+			code: "E405",
+		},
+		{
+			name: "M12: duplicate manifest key rejected",
+			files: map[string]string{
+				"kova.toml": `name = "app"
+permissions = []
+permissions = ["net(*)"]
 `,
 				"main.kova": `fn main() {}`,
 			},

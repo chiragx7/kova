@@ -167,34 +167,34 @@ func (l *loader) loadDependency(pkgName string, importSpan diag.Span) *LoadedPkg
 		pkgManifest = parsed
 	}
 
-	// CRITICAL ZERO-TRUST RULE: Enforce the STRICT INTERSECTION of the package's own manifest
-	// AND the host app's [dependencies] ceiling (neither can loosen the other!).
+	// CRITICAL ZERO-TRUST RULE (C2): Every imported dependency ALWAYS has a host ceiling.
+	// If the root kova.toml is missing, has no [dependencies] section, or does not list pkgName,
+	// the host ceiling defaults to ZERO permissions (PURE).
+	var hostAllowed []perms.PermSpec
 	if l.rootManifest != nil && l.rootManifest.HasDependencies {
-		hostAllowed, declared := l.rootManifest.DepCeilings[pkgName]
-		if !declared {
-			// Undeclared dependency under [dependencies] gets ZERO permissions
-			hostAllowed = nil
+		if allowed, declared := l.rootManifest.DepCeilings[pkgName]; declared {
+			hostAllowed = allowed
 		}
-		var effective []perms.PermSpec
-		for _, req := range pkgManifest.Permissions {
-			if !perms.Allows(hostAllowed, req) {
-				l.diags.Error(
-					"E405",
-					"SECURITY",
-					fmt.Sprintf("Dependency `%s` manifest requests `%s`, which is denied by host `kova.toml` [dependencies] ceiling.", pkgName, req),
-					importSpan,
-					fmt.Sprintf("Host allows `%s` permissions: %s", pkgName, formatPerms(hostAllowed)),
-				)
-			} else {
-				effective = append(effective, req)
-			}
+	}
+	var effective []perms.PermSpec
+	for _, req := range pkgManifest.Permissions {
+		if !perms.Allows(hostAllowed, req) {
+			l.diags.Error(
+				"E405",
+				"SECURITY",
+				fmt.Sprintf("Dependency `%s` manifest requests `%s`, which is denied by host `kova.toml` [dependencies] ceiling.", pkgName, req),
+				importSpan,
+				fmt.Sprintf("Host allows `%s` permissions: %s", pkgName, formatPerms(hostAllowed)),
+			)
+		} else {
+			effective = append(effective, req)
 		}
-		// Effective ceiling is strictly the subset allowed by BOTH the package manifest AND the host ceiling
-		pkgManifest = &perms.Manifest{
-			PackageName: pkgName,
-			HasCeiling:  true,
-			Permissions: effective,
-		}
+	}
+	// Effective ceiling is strictly the subset allowed by BOTH the package manifest AND the host ceiling
+	pkgManifest = &perms.Manifest{
+		PackageName: pkgName,
+		HasCeiling:  true,
+		Permissions: effective,
 	}
 
 	prog := parser.Parse(srcPath, src, l.diags)
@@ -218,6 +218,14 @@ func (l *loader) checkAndVerifyPkg(pkgName, filePath, src string, prog *ast.Prog
 		alias := imp.Alias
 		if alias == "" {
 			alias = imp.Path[len(imp.Path)-1]
+		}
+		if isReservedImportName(depName) {
+			l.diags.Error("E304", "IMPORT", fmt.Sprintf("Cannot import package using reserved built-in name `%s`.", depName), imp.Span, "Rename the package to avoid shadowing built-in modules.")
+			continue
+		}
+		if isReservedImportName(alias) {
+			l.diags.Error("E304", "IMPORT", fmt.Sprintf("Cannot use reserved built-in name `%s` as an import alias.", alias), imp.Span, "Choose a different alias after `as`.")
+			continue
 		}
 		if _, dup := importAliases[alias]; dup {
 			l.diags.Error("E302", "IMPORT", fmt.Sprintf("Duplicate import alias `%s`.", alias), imp.Span, "Use `import ... as <unique_alias>`.")
@@ -266,6 +274,15 @@ func (l *loader) checkAndVerifyPkg(pkgName, filePath, src string, prog *ast.Prog
 		Manifest:    manifest,
 		ImportAlias: importAliases,
 		PubFns:      pubFns,
+	}
+}
+
+func isReservedImportName(name string) bool {
+	switch name {
+	case "console", "clock", "env", "net", "fs", "str", "json", "Map", "List", "Option", "Result":
+		return true
+	default:
+		return false
 	}
 }
 

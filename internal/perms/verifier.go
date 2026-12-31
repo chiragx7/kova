@@ -91,14 +91,18 @@ func (v *verifier) verifyProgram(prog *ast.Program) *Result {
 		})
 	}
 
-	// Pass 2: Verify every function body (including blocking aliasing of privileged functions/modules).
+	// Pass 2: Verify every function body (tracking local variable scopes to avoid false E404 on shadowed names).
 	for _, decl := range prog.Decls {
 		fn, ok := decl.(*ast.FnDecl)
 		if !ok {
 			continue
 		}
 		granted := v.fnPerms[fn.Name]
-		v.checkBlock(fn.Body, fn.Name, granted)
+		locals := make(map[string]bool)
+		for _, p := range fn.Params {
+			locals[p.Name] = true
+		}
+		v.checkBlock(fn.Body, fn.Name, granted, locals)
 	}
 
 	return res
@@ -139,54 +143,70 @@ func (v *verifier) validatePerm(p ast.Permission) (PermSpec, bool) {
 	return PermSpec{Kind: p.Kind}, true
 }
 
-func (v *verifier) checkBlock(blk *ast.BlockStmt, fnName string, granted []PermSpec) {
+func copyLocals(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func (v *verifier) checkBlock(blk *ast.BlockStmt, fnName string, granted []PermSpec, parentLocals map[string]bool) {
 	if blk == nil {
 		return
 	}
+	locals := copyLocals(parentLocals)
 	for _, s := range blk.Stmts {
-		v.checkStmt(s, fnName, granted)
+		v.checkStmt(s, fnName, granted, locals)
 	}
 }
 
-func (v *verifier) checkStmt(stmt ast.Stmt, fnName string, granted []PermSpec) {
+func (v *verifier) checkStmt(stmt ast.Stmt, fnName string, granted []PermSpec, locals map[string]bool) {
 	switch s := stmt.(type) {
 	case *ast.LetStmt:
-		v.checkExpr(s.Value, fnName, granted)
+		v.checkExpr(s.Value, fnName, granted, locals)
+		locals[s.Name] = true
 	case *ast.AssignStmt:
-		v.checkExpr(s.Target, fnName, granted)
-		v.checkExpr(s.Value, fnName, granted)
+		v.checkExpr(s.Target, fnName, granted, locals)
+		v.checkExpr(s.Value, fnName, granted, locals)
 	case *ast.ReturnStmt:
-		v.checkExpr(s.Value, fnName, granted)
+		v.checkExpr(s.Value, fnName, granted, locals)
 	case *ast.IfStmt:
-		v.checkExpr(s.Cond, fnName, granted)
-		v.checkBlock(s.Then, fnName, granted)
+		v.checkExpr(s.Cond, fnName, granted, locals)
+		v.checkBlock(s.Then, fnName, granted, locals)
 		if s.Else != nil {
 			switch e := s.Else.(type) {
 			case *ast.BlockStmt:
-				v.checkBlock(e, fnName, granted)
+				v.checkBlock(e, fnName, granted, locals)
 			case *ast.IfStmt:
-				v.checkStmt(e, fnName, granted)
+				v.checkStmt(e, fnName, granted, locals)
 			}
 		}
 	case *ast.WhileStmt:
-		v.checkExpr(s.Cond, fnName, granted)
-		v.checkBlock(s.Body, fnName, granted)
+		v.checkExpr(s.Cond, fnName, granted, locals)
+		v.checkBlock(s.Body, fnName, granted, locals)
 	case *ast.ForStmt:
-		v.checkExpr(s.Iter, fnName, granted)
-		v.checkBlock(s.Body, fnName, granted)
+		v.checkExpr(s.Iter, fnName, granted, locals)
+		loopLocals := copyLocals(locals)
+		loopLocals[s.Var] = true
+		v.checkBlock(s.Body, fnName, granted, loopLocals)
 	case *ast.ExprStmt:
-		v.checkExpr(s.Expr, fnName, granted)
+		v.checkExpr(s.Expr, fnName, granted, locals)
 	case *ast.BlockStmt:
-		v.checkBlock(s, fnName, granted)
+		v.checkBlock(s, fnName, granted, locals)
 	}
 }
 
-func (v *verifier) checkExpr(expr ast.Expr, fnName string, granted []PermSpec) {
+func (v *verifier) checkExpr(expr ast.Expr, fnName string, granted []PermSpec, locals map[string]bool) {
 	if expr == nil {
 		return
 	}
 	switch e := expr.(type) {
 	case *ast.Ident:
+		// M10 fix: local variables/params shadowing a top-level function name are NOT function aliases
+		if locals[e.Name] {
+			return
+		}
 		// Prevent aliasing privileged user functions (e.g. `let f = steal_secret; f()`)
 		if calleePerms, exists := v.fnPerms[e.Name]; exists && len(calleePerms) > 0 {
 			v.diags.Error(
@@ -198,23 +218,13 @@ func (v *verifier) checkExpr(expr ast.Expr, fnName string, granted []PermSpec) {
 			)
 		}
 	case *ast.UnaryExpr:
-		v.checkExpr(e.Operand, fnName, granted)
+		v.checkExpr(e.Operand, fnName, granted, locals)
 	case *ast.BinaryExpr:
-		v.checkExpr(e.Left, fnName, granted)
-		v.checkExpr(e.Right, fnName, granted)
+		v.checkExpr(e.Left, fnName, granted, locals)
+		v.checkExpr(e.Right, fnName, granted, locals)
 	case *ast.FieldExpr:
 		// Prevent aliasing privileged module members (e.g. `let p = console.println`)
-		if mod, ok := e.Object.(*ast.Ident); ok {
-			if isPrivilegedModule(mod.Name) {
-				v.diags.Error(
-					"E404",
-					"SECURITY",
-					fmt.Sprintf("Cannot reference privileged operation `%s.%s` as a value.", mod.Name, e.Field),
-					e.Span,
-					"Call privileged module operations directly so Kova can statically verify permissions.",
-				)
-				return
-			}
+		if mod, ok := e.Object.(*ast.Ident); ok && !locals[mod.Name] {
 			if depFns, ok := v.depFnPerms[mod.Name]; ok {
 				if reqs, exists := depFns[e.Field]; exists && len(reqs) > 0 {
 					v.diags.Error(
@@ -227,43 +237,78 @@ func (v *verifier) checkExpr(expr ast.Expr, fnName string, granted []PermSpec) {
 					return
 				}
 			}
+			if isPrivilegedModule(mod.Name) {
+				v.diags.Error(
+					"E404",
+					"SECURITY",
+					fmt.Sprintf("Cannot reference privileged operation `%s.%s` as a value.", mod.Name, e.Field),
+					e.Span,
+					"Call privileged module operations directly so Kova can statically verify permissions.",
+				)
+				return
+			}
 		}
-		v.checkExpr(e.Object, fnName, granted)
+		v.checkExpr(e.Object, fnName, granted, locals)
 	case *ast.IndexExpr:
-		v.checkExpr(e.Object, fnName, granted)
-		v.checkExpr(e.Index, fnName, granted)
+		v.checkExpr(e.Object, fnName, granted, locals)
+		v.checkExpr(e.Index, fnName, granted, locals)
 	case *ast.TryExpr:
-		v.checkExpr(e.Expr, fnName, granted)
+		v.checkExpr(e.Expr, fnName, granted, locals)
 	case *ast.ListLit:
 		for _, el := range e.Elements {
-			v.checkExpr(el, fnName, granted)
+			v.checkExpr(el, fnName, granted, locals)
 		}
 	case *ast.StructLit:
 		for _, f := range e.Fields {
-			v.checkExpr(f.Value, fnName, granted)
+			v.checkExpr(f.Value, fnName, granted, locals)
 		}
 	case *ast.MatchExpr:
-		v.checkExpr(e.Subject, fnName, granted)
+		v.checkExpr(e.Subject, fnName, granted, locals)
 		for _, arm := range e.Arms {
+			armLocals := copyLocals(locals)
+			if arm.Pattern.Kind == "ident" {
+				armLocals[arm.Pattern.Name] = true
+			}
+			for _, b := range arm.Pattern.Bindings {
+				armLocals[b] = true
+			}
 			if arm.Body != nil {
-				v.checkExpr(arm.Body, fnName, granted)
+				v.checkExpr(arm.Body, fnName, granted, armLocals)
 			}
 			if arm.Block != nil {
-				v.checkBlock(arm.Block, fnName, granted)
+				v.checkBlock(arm.Block, fnName, granted, armLocals)
 			}
 		}
 	case *ast.CallExpr:
 		for _, arg := range e.Args {
-			v.checkExpr(arg, fnName, granted)
+			v.checkExpr(arg, fnName, granted, locals)
 		}
 		v.checkCallPermissions(e, fnName, granted)
 	}
 }
 
 func (v *verifier) checkCallPermissions(call *ast.CallExpr, callerName string, granted []PermSpec) {
-	// Case 1: Built-in privileged module call (console.*, env.*, net.*, fs.*, clock.*)
 	if fe, ok := call.Callee.(*ast.FieldExpr); ok {
 		if modIdent, ok := fe.Object.(*ast.Ident); ok {
+			// Defense in depth (C1): check imported packages BEFORE built-in module names
+			if depFns, ok := v.depFnPerms[modIdent.Name]; ok {
+				if reqs, exists := depFns[fe.Field]; exists {
+					for _, req := range reqs {
+						if !Allows(granted, req) {
+							v.diags.Error(
+								"E401",
+								"SECURITY",
+								fmt.Sprintf("Permission denied: `%s` calls `%s.%s`, which requires `%s`.", callerName, modIdent.Name, fe.Field, req),
+								call.Span,
+								fmt.Sprintf("Add `needs %s` to function `%s` (if trusted).", req, callerName),
+							)
+						}
+					}
+				}
+				return
+			}
+
+			// Built-in privileged module call (console.*, env.*, net.*, fs.*, clock.*)
 			switch modIdent.Name {
 			case "console":
 				req := PermSpec{Kind: "console"}
@@ -280,7 +325,6 @@ func (v *verifier) checkCallPermissions(call *ast.CallExpr, callerName string, g
 						return
 					}
 				}
-				// Dynamic key: require at least one env(...) permission at compile time (runtime guard enforces exact key)
 				v.requireAnyOfKind(granted, "env", callerName, call.Span)
 				return
 			case "net":
@@ -320,24 +364,6 @@ func (v *verifier) checkCallPermissions(call *ast.CallExpr, callerName string, g
 					v.requireAnyOfKind(granted, kind, callerName, call.Span)
 					return
 				}
-			}
-
-			// Case 1b: Imported package function call — caller must hold all permissions required by imported fn
-			if depFns, ok := v.depFnPerms[modIdent.Name]; ok {
-				if reqs, exists := depFns[fe.Field]; exists {
-					for _, req := range reqs {
-						if !Allows(granted, req) {
-							v.diags.Error(
-								"E401",
-								"SECURITY",
-								fmt.Sprintf("Permission denied: `%s` calls `%s.%s`, which requires `%s`.", callerName, modIdent.Name, fe.Field, req),
-								call.Span,
-								fmt.Sprintf("Add `needs %s` to function `%s` (if trusted).", req, callerName),
-							)
-						}
-					}
-				}
-				return
 			}
 		}
 	}

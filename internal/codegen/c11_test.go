@@ -1109,7 +1109,7 @@ fn main() needs console {
 }
 `
 	outDos, codeDos := compileAndRun(t, dosSrc, []string{"KOVA_MAX_STEPS=1000"})
-	if codeDos != 105 || !strings.Contains(outDos, "loop step limit exceeded") {
+    if codeDos != 105 || !strings.Contains(outDos, "execution step limit exceeded") {
 		t.Fatalf("expected loop fuel trap (exit 105), got code=%d out=%q", codeDos, outDos)
 	}
 }
@@ -1253,7 +1253,7 @@ fn main() needs console {
 }
 `
 	outForDos, codeForDos := compileAndRun(t, forDosSrc, []string{"KOVA_MAX_STEPS=500"})
-	if codeForDos != 105 || !strings.Contains(outForDos, "loop step limit exceeded") {
+    if codeForDos != 105 || !strings.Contains(outForDos, "execution step limit exceeded") {
 		t.Fatalf("expected for-loop fuel trap (exit 105), got code=%d out=%q", codeForDos, outForDos)
 	}
 
@@ -1261,6 +1261,55 @@ fn main() needs console {
 	outNormal, codeNormal := compileAndRun(t, forDosSrc, []string{"KOVA_MAX_STEPS=-5"})
 	if codeNormal != 0 || strings.TrimSpace(outNormal) != "49995000" {
 		t.Fatalf("expected invalid KOVA_MAX_STEPS=-5 to use default and succeed, got code=%d out=%q", codeNormal, outNormal)
+	}
+}
+
+func TestE2EAssignmentReallocationMutableLValuesAndRecursiveFuel(t *testing.T) {
+	src := `struct Item { value: Int }
+struct Box { value: Int }
+
+fn grow(mut items: List<Item>) -> Int {
+    for i in 0..100 {
+        items.push(Item { value: i })
+    }
+    return 77
+}
+
+fn increment(mut value: Int) {
+    value += 1
+}
+
+fn tree(n: Int) -> Int {
+    if n <= 0 { return 1 }
+    return tree(n - 1) + tree(n - 1)
+}
+
+fn main() needs console {
+    let mut items: List<Item> = [Item { value: 1 }]
+    items[0].value = grow(items)
+    let mut box = Box { value: 1 }
+    increment(box.value)
+    let mut values: List<Int> = [10]
+    increment(values[0])
+    console.print_int(items[0].value)
+    console.print_int(box.value)
+    console.print_int(values[0])
+}
+`
+	out, code := compileAndRun(t, src, nil)
+	if code != 0 || out != "77\n2\n11\n" {
+		t.Fatalf("assignment reallocation or mutable lvalue argument failed: code=%d out=%q", code, out)
+	}
+
+	recursiveSrc := `fn tree(n: Int) -> Int {
+    if n <= 0 { return 1 }
+    return tree(n - 1) + tree(n - 1)
+}
+fn main() needs console { console.print_int(tree(18)) }
+`
+	out, code = compileAndRun(t, recursiveSrc, []string{"KOVA_MAX_STEPS=100"})
+	if code != 105 || !strings.Contains(out, "execution step limit exceeded") {
+		t.Fatalf("expected recursive-call fuel trap (exit 105), got code=%d out=%q", code, out)
 	}
 }
 
@@ -2104,7 +2153,6 @@ fn main() needs console {
 	}
 }
 
-
 func TestRound3CopyLeaksClosedAndLValueAssign(t *testing.T) {
 	// 1. Copy leaks closed: putting an immutable List/Map/Struct into a List literal, Struct literal,
 	// .push(), or Option/Enum wrapper must deep-clone so mutating the container NEVER mutates the original.
@@ -2270,7 +2318,6 @@ func TestRound3HTTPNulByteAndSlowLorisTimeout(t *testing.T) {
 	}
 }
 
-
 func TestRound3MutParamAliasingClosed(t *testing.T) {
 	// Passing the same list as both a non-mut param and a mut param must NOT alias
 	src := `fn mutate_and_read(x: List<Int>, mut y: List<Int>) -> Int {
@@ -2290,7 +2337,6 @@ fn main() needs console {
 		t.Fatalf("mut-param aliasing test failed: code=%d out=%q (want 42\\n999\\n)", code, out)
 	}
 }
-
 
 func TestSelfRedTeamMixedCaseURLScheme(t *testing.T) {
 	// The verifier normalizes scheme case, so the runtime must accept the same URLs (no checker/runtime mismatch)

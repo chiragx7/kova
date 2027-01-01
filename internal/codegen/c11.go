@@ -110,39 +110,85 @@ func (g *cgen) generateBundle() (string, error) {
 	allPkgs = append(allPkgs, g.bundle.Packages...)
 	allPkgs = append(allPkgs, g.bundle.Root)
 
-	// 1a. Emit enum typedefs and struct typedefs in topological order (supports forward-referenced structs: H3)
+	// 1. Emit ALL user types (enums + structs, every package) in one dependency-ordered pass.
+	// A type is emitted only after every type it embeds by value (directly, or via Option/Result/List).
+	// Each struct block also emits its clone prototype and List wrapper, so `List<Struct>` fields and
+	// enum payloads of struct types always see complete definitions.
+	type typeNode struct {
+		pkg *pkgloader.LoadedPkg
+		sd  *ast.StructDecl
+		ed  *ast.EnumDecl
+	}
+	nodes := make(map[string]*typeNode)
+	var order []string
 	for _, pkg := range allPkgs {
-		g.setPkg(pkg)
 		for _, decl := range pkg.Program.Decls {
-			if ed, ok := decl.(*ast.EnumDecl); ok {
-				g.emitEnumDef(ed)
+			switch d := decl.(type) {
+			case *ast.StructDecl:
+				key := structSymbol(pkg.Name, d.Name)
+				nodes[key] = &typeNode{pkg: pkg, sd: d}
+				order = append(order, key)
+			case *ast.EnumDecl:
+				key := enumSymbol(pkg.Name, d.Name)
+				nodes[key] = &typeNode{pkg: pkg, ed: d}
+				order = append(order, key)
 			}
 		}
-		var structs []*ast.StructDecl
-		for _, decl := range pkg.Program.Decls {
-			if sd, ok := decl.(*ast.StructDecl); ok {
-				structs = append(structs, sd)
+	}
+	state := make(map[string]int) // 0=unvisited, 1=in progress, 2=done
+	var visit func(key string) error
+	visit = func(key string) error {
+		switch state[key] {
+		case 2:
+			return nil
+		case 1:
+			return fmt.Errorf("internal error: recursive type cycle through %s reached codegen", key)
+		}
+		n, ok := nodes[key]
+		if !ok {
+			return nil
+		}
+		state[key] = 1
+		var embedded []types.Type
+		if n.sd != nil {
+			st := n.pkg.TypeInfo.Structs[n.sd.Name]
+			for _, fname := range st.FieldOrder {
+				embedded = append(embedded, st.Fields[fname])
+			}
+		} else {
+			et := n.pkg.TypeInfo.Enums[n.ed.Name]
+			for _, vname := range et.VariantOrder {
+				embedded = append(embedded, et.Variants[vname]...)
 			}
 		}
-		for _, sd := range topoSortStructs(structs, pkg.TypeInfo) {
-			g.emitStructTypedef(sd)
+		for _, ft := range embedded {
+			for _, dep := range userTypeDeps(ft) {
+				if err := visit(dep); err != nil {
+					return err
+				}
+			}
+		}
+		g.setPkg(n.pkg)
+		if n.sd != nil {
+			g.emitStructTypedef(n.sd)
+		} else {
+			g.emitEnumDef(n.ed)
+		}
+		state[key] = 2
+		return nil
+	}
+	for _, key := range order {
+		if err := visit(key); err != nil {
+			return "", err
 		}
 	}
 
-	// 1b. Emit deep-clone helpers and typed List wrappers for all structs (supports any declaration order)
+	// 1b. Emit deep-clone function bodies (all prototypes and List wrappers already exist)
 	for _, pkg := range allPkgs {
 		g.setPkg(pkg)
 		for _, decl := range pkg.Program.Decls {
 			if sd, ok := decl.(*ast.StructDecl); ok {
-				g.emitStructCloneProto(sd)
-			}
-		}
-	}
-	for _, pkg := range allPkgs {
-		g.setPkg(pkg)
-		for _, decl := range pkg.Program.Decls {
-			if sd, ok := decl.(*ast.StructDecl); ok {
-				g.emitStructCloneAndList(sd)
+				g.emitStructCloneDef(sd)
 			}
 		}
 	}
@@ -300,7 +346,7 @@ static inline void kova_arena_free(void) {
     _kova_slab_head = NULL;
 }
 
-/* --- Anti-DoS Deterministic Loop Fuel Guard --- */
+/* --- Anti-DoS Deterministic Execution Fuel Guard --- */
 static int64_t _kova_fuel = 100000000LL;
 
 static inline void kova_fuel_init(void) {
@@ -313,7 +359,7 @@ static inline void kova_fuel_init(void) {
 
 static inline void kova_fuel_tick(void) {
     if (--_kova_fuel <= 0) {
-        fprintf(stderr, "KOVA RUNTIME PANIC: loop step limit exceeded (anti-DoS fuel guard)\n");
+		fprintf(stderr, "KOVA RUNTIME PANIC: execution step limit exceeded (anti-DoS fuel guard)\n");
         kova_arena_free();
         exit(105);
     }
@@ -324,6 +370,7 @@ static int64_t _kova_call_depth = 0;
 #define KOVA_MAX_CALL_DEPTH 1024
 
 static inline void kova_enter_fn(void) {
+	kova_fuel_tick();
     if (++_kova_call_depth > KOVA_MAX_CALL_DEPTH) {
         fprintf(stderr, "KOVA RUNTIME PANIC: maximum recursion depth (%d) exceeded\n", KOVA_MAX_CALL_DEPTH);
         kova_arena_free();
@@ -1089,26 +1136,26 @@ static inline bool kova_is_proc_or_sys(const char* path) {
 
 #if defined(__linux__) && defined(SYS_openat2)
 static inline int kova_open_dir_nofollow(const char* path) {
-    int anchor_fd;
-    const char* relative_path = path;
-    if (path[0] == '/') {
-        anchor_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        while (*relative_path == '/') relative_path++;
-        if (*relative_path == '\0') relative_path = ".";
-    } else {
-        anchor_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    }
-    if (anchor_fd < 0) return -1;
+	int anchor_fd;
+	const char* relative_path = path;
+	if (path[0] == '/') {
+		anchor_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		while (*relative_path == '/') relative_path++;
+		if (*relative_path == '\0') relative_path = ".";
+	} else {
+		anchor_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	}
+	if (anchor_fd < 0) return -1;
 
-    struct open_how how;
-    memset(&how, 0, sizeof(how));
-    how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
-    long fd = syscall(SYS_openat2, anchor_fd, relative_path, &how, sizeof(how));
-    int saved_errno = errno;
-    close(anchor_fd);
-    errno = saved_errno;
-    return (int)fd;
+	struct open_how how;
+	memset(&how, 0, sizeof(how));
+	how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+	long fd = syscall(SYS_openat2, anchor_fd, relative_path, &how, sizeof(how));
+	int saved_errno = errno;
+	close(anchor_fd);
+	errno = saved_errno;
+	return (int)fd;
 }
 #endif
 
@@ -1187,11 +1234,11 @@ static inline FILE* kova_open_scoped(const char* target, const char* const* allo
         }
 
 #if defined(__linux__) && defined(SYS_openat2)
-        int dirfd = kova_open_dir_nofollow(dir_open_buf);
+		int dirfd = kova_open_dir_nofollow(dir_open_buf);
         if (dirfd < 0) {
-            *err_out = (errno == EXDEV || errno == ELOOP)
-                ? "SECURITY VIOLATION: kernel blocked symlink or sandbox escape in allowed base directory"
-                : "SECURITY VIOLATION: allowed base directory inaccessible";
+			*err_out = (errno == EXDEV || errno == ELOOP)
+				? "SECURITY VIOLATION: kernel blocked symlink or sandbox escape in allowed base directory"
+				: "SECURITY VIOLATION: allowed base directory inaccessible";
             return NULL;
         }
         struct open_how how;
@@ -1230,8 +1277,8 @@ static inline FILE* kova_open_scoped(const char* target, const char* const* allo
         *err_out = for_write ? "failed to open file for writing" : "failed to open file for reading";
         return NULL;
 #else
-        *err_out = "SECURITY VIOLATION: scoped filesystem access requires Linux openat2 support";
-        return NULL;
+		*err_out = "SECURITY VIOLATION: scoped filesystem access requires Linux openat2 support";
+		return NULL;
 #endif
     }
 
@@ -2030,24 +2077,21 @@ func (g *cgen) emitEnumDef(ed *ast.EnumDecl) {
 
 func (g *cgen) emitStructTypedef(sd *ast.StructDecl) {
 	st := g.info.Structs[sd.Name]
-	sym := structSymbol(g.curPkg.Name, sd.Name)
+	sym := structSymbol(st.Pkg, sd.Name)
 	g.buf.WriteString("typedef struct {\n")
 	for _, fname := range st.FieldOrder {
 		fmt.Fprintf(&g.buf, "    %s kf_%s;\n", g.cType(st.Fields[fname]), fname)
 	}
 	fmt.Fprintf(&g.buf, "} %s;\n", sym)
 	fmt.Fprintf(&g.buf, "typedef struct { bool is_some; %s value; } KovaOption_%s;\n", sym, sym)
-	fmt.Fprintf(&g.buf, "typedef struct { bool is_ok; %s ok; const char* err; } KovaResult_%s;\n\n", sym, sym)
-}
-
-func (g *cgen) emitStructCloneProto(sd *ast.StructDecl) {
-	sym := structSymbol(g.curPkg.Name, sd.Name)
+	fmt.Fprintf(&g.buf, "typedef struct { bool is_ok; %s ok; const char* err; } KovaResult_%s;\n", sym, sym)
 	fmt.Fprintf(&g.buf, "static inline %s %s_clone(const %s* s);\n", sym, sym, sym)
+	fmt.Fprintf(&g.buf, "KOVA_DEFINE_LIST_DEEP(KovaList_%s, %s, %s_clone)\n\n", sym, sym, sym)
 }
 
-func (g *cgen) emitStructCloneAndList(sd *ast.StructDecl) {
+func (g *cgen) emitStructCloneDef(sd *ast.StructDecl) {
 	st := g.info.Structs[sd.Name]
-	sym := structSymbol(g.curPkg.Name, sd.Name)
+	sym := structSymbol(st.Pkg, sd.Name)
 	fmt.Fprintf(&g.buf, "static inline %s %s_clone(const %s* s) {\n", sym, sym, sym)
 	fmt.Fprintf(&g.buf, "    %s out = *s;\n", sym)
 	for _, fname := range st.FieldOrder {
@@ -2062,8 +2106,25 @@ func (g *cgen) emitStructCloneAndList(sd *ast.StructDecl) {
 			fmt.Fprintf(&g.buf, "    out.kf_%s = %s_clone(&s->kf_%s);\n", fname, fsym, fname)
 		}
 	}
-	fmt.Fprintf(&g.buf, "    return out;\n}\n")
-	fmt.Fprintf(&g.buf, "KOVA_DEFINE_LIST_DEEP(KovaList_%s, %s, %s_clone)\n\n", sym, sym, sym)
+	fmt.Fprintf(&g.buf, "    return out;\n}\n\n")
+}
+
+// userTypeDeps returns the C symbols of user structs/enums that must be fully defined before a
+// field or payload of type t can be declared (by-value embedding, including inside Option/Result/List).
+func userTypeDeps(t types.Type) []string {
+	switch tt := t.(type) {
+	case *types.StructType:
+		return []string{structSymbol(tt.Pkg, tt.Name)}
+	case *types.EnumType:
+		return []string{enumSymbol(tt.Pkg, tt.Name)}
+	case *types.OptionType:
+		return userTypeDeps(tt.Inner)
+	case *types.ResultType:
+		return append(userTypeDeps(tt.Ok), userTypeDeps(tt.Err)...)
+	case *types.ListType:
+		return userTypeDeps(tt.Elem)
+	}
+	return nil
 }
 
 func (g *cgen) emitFnSignature(fn *ast.FnDecl) {
@@ -2181,81 +2242,41 @@ func (g *cgen) emitStmt(stmt ast.Stmt) error {
 		return nil
 
 	case *ast.AssignStmt:
-		// Bounds-checked list element assignment: xs[i] = val (or +=, -=, *=, /=)
-		if idxExpr, ok := s.Target.(*ast.IndexExpr); ok {
-			objT := g.info.ExprTypes[idxExpr.Object]
-			if lt, ok := objT.(*types.ListType); ok {
-				listName := g.listTypeName(lt.Elem)
-				objPtr, err := g.emitListPtr(idxExpr.Object)
-				if err != nil {
-					return err
-				}
-				idxVal, err := g.emitExpr(idxExpr.Index)
-				if err != nil {
-					return err
-				}
-				var rhsVal string
-				if s.Op == lexer.ASSIGN {
-					rhsVal, err = g.emitOwnedValue(s.Value)
-				} else {
-					rhsVal, err = g.emitExpr(s.Value)
-				}
-				if err != nil {
-					return err
-				}
-				idxTmp := g.nextTmp("idx")
-				g.line("int64_t %s = %s;", idxTmp, idxVal)
-				finalVal := rhsVal
-				if s.Op != lexer.ASSIGN {
-					curVal := fmt.Sprintf("%s_get(%s, %s)", listName, objPtr, idxTmp)
-					switch s.Op {
-					case lexer.PLUS_EQ:
-						if lt.Elem.Equals(types.Int) {
-							finalVal = fmt.Sprintf("kova_add_i64(%s, %s)", curVal, rhsVal)
-						} else {
-							finalVal = fmt.Sprintf("((%s) + (%s))", curVal, rhsVal)
-						}
-					case lexer.MINUS_EQ:
-						if lt.Elem.Equals(types.Int) {
-							finalVal = fmt.Sprintf("kova_sub_i64(%s, %s)", curVal, rhsVal)
-						} else {
-							finalVal = fmt.Sprintf("((%s) - (%s))", curVal, rhsVal)
-						}
-					case lexer.STAR_EQ:
-						if lt.Elem.Equals(types.Int) {
-							finalVal = fmt.Sprintf("kova_mul_i64(%s, %s)", curVal, rhsVal)
-						} else {
-							finalVal = fmt.Sprintf("((%s) * (%s))", curVal, rhsVal)
-						}
-					case lexer.SLASH_EQ:
-						if lt.Elem.Equals(types.Int) {
-							finalVal = fmt.Sprintf("kova_div_i64(%s, %s)", curVal, rhsVal)
-						} else {
-							finalVal = fmt.Sprintf("((%s) / (%s))", curVal, rhsVal)
-						}
-					}
-				}
-				g.line("%s_set(%s, %s, %s);", listName, objPtr, idxTmp, finalVal)
-				return nil
-			}
+		indexTemps := make(map[*ast.IndexExpr]string)
+		if err := g.emitLValueIndexTemps(s.Target, indexTemps); err != nil {
+			return err
 		}
-
-		// Round 3 fix: resolve arbitrary assignable lvalues (including `l[0].n += 1`, `l[0].a.b = 5`) via pointer temp
 		tt := g.info.ExprTypes[s.Target]
-		lvPtrExpr, err := g.emitLValuePtr(s.Target)
+		lvPtrExpr, err := g.emitLValuePtrWithIndexes(s.Target, indexTemps)
 		if err != nil {
 			return err
 		}
 		lvPtr := g.nextTmp("lv")
 		g.line("%s* %s = %s;", g.cType(tt), lvPtr, lvPtrExpr)
-		var val string
+		g.line("(void)%s;", lvPtr)
+		var oldVal string
+		if s.Op != lexer.ASSIGN {
+			oldVal = g.nextTmp("old")
+			g.line("%s %s = *%s;", g.cType(tt), oldVal, lvPtr)
+		}
+		var valExpr string
 		if s.Op == lexer.ASSIGN {
-			val, err = g.emitOwnedValue(s.Value)
+			valExpr, err = g.emitOwnedValue(s.Value)
 		} else {
-			val, err = g.emitExpr(s.Value)
+			valExpr, err = g.emitExpr(s.Value)
 		}
 		if err != nil {
 			return err
+		}
+		val := g.nextTmp("rhs")
+		g.line("%s %s = %s;", g.cType(tt), val, valExpr)
+		if len(indexTemps) > 0 {
+			lvPtrExpr, err = g.emitLValuePtrWithIndexes(s.Target, indexTemps)
+			if err != nil {
+				return err
+			}
+			lvPtr = g.nextTmp("lv")
+			g.line("%s* %s = %s;", g.cType(tt), lvPtr, lvPtrExpr)
 		}
 		target := "(*" + lvPtr + ")"
 		switch s.Op {
@@ -2263,27 +2284,27 @@ func (g *cgen) emitStmt(stmt ast.Stmt) error {
 			g.line("%s = %s;", target, val)
 		case lexer.PLUS_EQ:
 			if tt.Equals(types.Int) {
-				g.line("%s = kova_add_i64(%s, %s);", target, target, val)
+				g.line("%s = kova_add_i64(%s, %s);", target, oldVal, val)
 			} else {
-				g.line("%s += %s;", target, val)
+				g.line("%s = %s + %s;", target, oldVal, val)
 			}
 		case lexer.MINUS_EQ:
 			if tt.Equals(types.Int) {
-				g.line("%s = kova_sub_i64(%s, %s);", target, target, val)
+				g.line("%s = kova_sub_i64(%s, %s);", target, oldVal, val)
 			} else {
-				g.line("%s -= %s;", target, val)
+				g.line("%s = %s - %s;", target, oldVal, val)
 			}
 		case lexer.STAR_EQ:
 			if tt.Equals(types.Int) {
-				g.line("%s = kova_mul_i64(%s, %s);", target, target, val)
+				g.line("%s = kova_mul_i64(%s, %s);", target, oldVal, val)
 			} else {
-				g.line("%s *= %s;", target, val)
+				g.line("%s = %s * %s;", target, oldVal, val)
 			}
 		case lexer.SLASH_EQ:
 			if tt.Equals(types.Int) {
-				g.line("%s = kova_div_i64(%s, %s);", target, target, val)
+				g.line("%s = kova_div_i64(%s, %s);", target, oldVal, val)
 			} else {
-				g.line("%s /= %s;", target, val)
+				g.line("%s = %s / %s;", target, oldVal, val)
 			}
 		}
 		return nil
@@ -3149,17 +3170,29 @@ func (g *cgen) emitCallArgs(rawArgs []ast.Expr, sig *types.FnType) ([]string, er
 			}
 		}
 	}
+	type deferredMutableArg struct {
+		expr      ast.Expr
+		indexes   map[*ast.IndexExpr]string
+		name      string
+		argType   types.Type
+	}
+	var deferred []deferredMutableArg
 	var args []string
 	for i, a := range rawArgs {
 		if sig != nil && i < len(sig.Params) && sig.Params[i].Mutable {
-			if aid, ok := a.(*ast.Ident); ok {
-				if g.ptrVars[aid.Name] {
-					args = append(args, "kv_"+aid.Name)
-				} else {
-					args = append(args, "&kv_"+aid.Name)
-				}
-				continue
+			if !isLValueExpr(a) {
+				return nil, fmt.Errorf("mutable argument %d is not an assignable lvalue", i+1)
 			}
+			indexes := make(map[*ast.IndexExpr]string)
+			if err := g.emitLValueIndexTemps(a, indexes); err != nil {
+				return nil, err
+			}
+			name := g.nextTmp("mut")
+			deferred = append(deferred, deferredMutableArg{
+				expr: a, indexes: indexes, name: name, argType: g.info.ExprTypes[a],
+			})
+			args = append(args, name)
+			continue
 		}
 		var ae string
 		var err error
@@ -3179,6 +3212,13 @@ func (g *cgen) emitCallArgs(rawArgs []ast.Expr, sig *types.FnType) ([]string, er
 		} else {
 			args = append(args, ae)
 		}
+	}
+	for _, arg := range deferred {
+		ptrExpr, err := g.emitLValuePtrWithIndexes(arg.expr, arg.indexes)
+		if err != nil {
+			return nil, err
+		}
+		g.line("%s* %s = %s;", g.cType(arg.argType), arg.name, ptrExpr)
 	}
 	return args, nil
 }
@@ -3248,6 +3288,32 @@ func (g *cgen) emitOwnedValue(expr ast.Expr) (string, error) {
 // emitLValuePtr resolves any assignable lvalue (Ident, FieldExpr, IndexExpr to arbitrary depth)
 // into a C pointer expression, evaluating index sub-expressions once into temporaries.
 func (g *cgen) emitLValuePtr(expr ast.Expr) (string, error) {
+	return g.emitLValuePtrWithIndexes(expr, nil)
+}
+
+func (g *cgen) emitLValueIndexTemps(expr ast.Expr, indexes map[*ast.IndexExpr]string) error {
+	switch e := expr.(type) {
+	case *ast.FieldExpr:
+		return g.emitLValueIndexTemps(e.Object, indexes)
+	case *ast.IndexExpr:
+		if err := g.emitLValueIndexTemps(e.Object, indexes); err != nil {
+			return err
+		}
+		if _, ok := g.info.ExprTypes[e.Object].(*types.ListType); !ok {
+			return nil
+		}
+		idxVal, err := g.emitExpr(e.Index)
+		if err != nil {
+			return err
+		}
+		idxTmp := g.nextTmp("idx")
+		g.line("int64_t %s = %s;", idxTmp, idxVal)
+		indexes[e] = idxTmp
+	}
+	return nil
+}
+
+func (g *cgen) emitLValuePtrWithIndexes(expr ast.Expr, indexes map[*ast.IndexExpr]string) (string, error) {
 	switch e := expr.(type) {
 	case *ast.Ident:
 		if g.ptrVars[e.Name] {
@@ -3255,23 +3321,26 @@ func (g *cgen) emitLValuePtr(expr ast.Expr) (string, error) {
 		}
 		return "&kv_" + e.Name, nil
 	case *ast.FieldExpr:
-		objPtr, err := g.emitLValuePtr(e.Object)
+		objPtr, err := g.emitLValuePtrWithIndexes(e.Object, indexes)
 		if err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("&((%s)->kf_%s)", objPtr, e.Field), nil
 	case *ast.IndexExpr:
 		if lt, ok := g.info.ExprTypes[e.Object].(*types.ListType); ok {
-			outerPtr, err := g.emitLValuePtr(e.Object)
+			outerPtr, err := g.emitLValuePtrWithIndexes(e.Object, indexes)
 			if err != nil {
 				return "", err
 			}
-			idxVal, err := g.emitExpr(e.Index)
-			if err != nil {
-				return "", err
+			idxTmp, ok := indexes[e]
+			if !ok {
+				idxVal, err := g.emitExpr(e.Index)
+				if err != nil {
+					return "", err
+				}
+				idxTmp = g.nextTmp("idx")
+				g.line("int64_t %s = %s;", idxTmp, idxVal)
 			}
-			idxTmp := g.nextTmp("idx")
-			g.line("int64_t %s = %s;", idxTmp, idxVal)
 			return fmt.Sprintf("%s_at(%s, %s)", g.listTypeName(lt.Elem), outerPtr, idxTmp), nil
 		}
 	}
@@ -3291,8 +3360,12 @@ func isLValueExpr(expr ast.Expr) bool {
 }
 
 func (g *cgen) emitListPtr(expr ast.Expr) (string, error) {
+	return g.emitListPtrWithIndexes(expr, nil)
+}
+
+func (g *cgen) emitListPtrWithIndexes(expr ast.Expr, indexes map[*ast.IndexExpr]string) (string, error) {
 	if isLValueExpr(expr) {
-		return g.emitLValuePtr(expr)
+		return g.emitLValuePtrWithIndexes(expr, indexes)
 	}
 	v, err := g.emitExpr(expr)
 	if err != nil {

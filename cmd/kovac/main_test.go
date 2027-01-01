@@ -152,3 +152,35 @@ func TestRound3BuildNeverOverwritesSource(t *testing.T) {
 		t.Fatalf("DATA LOSS: kovac build -o <same-file> modified source file!")
 	}
 }
+
+func TestRound4RunNeverOverwritesSource(t *testing.T) {
+	bin := buildCLI(t)
+	tmp := t.TempDir()
+	sourcePath := filepath.Join(tmp, "run.kova")
+	src := "fn main() needs console {\n    console.println(\"SAFE_SOURCE\")\n}\n"
+	if err := os.WriteFile(sourcePath, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, outputPath := range []string{sourcePath, filepath.Join(tmp, "source-hardlink.kova")} {
+		if outputPath != sourcePath {
+			if err := os.Link(sourcePath, outputPath); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := exec.Command(bin, "run", sourcePath, "-o", outputPath).CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected kovac run -o same source file to fail, but it succeeded:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "refusing to overwrite input source file") {
+			t.Errorf("expected clear overwrite refusal error, got:\n%s", string(out))
+		}
+		after, readErr := os.ReadFile(sourcePath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(after) != src {
+			t.Fatalf("DATA LOSS: kovac run -o modified source through %q", outputPath)
+		}
+	}
+}

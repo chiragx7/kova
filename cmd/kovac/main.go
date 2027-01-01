@@ -12,6 +12,33 @@ import (
 	"kova/internal/pkgloader"
 )
 
+func pathsReferToSameFile(inputPath, outputPath string) (bool, error) {
+	absInput, err := filepath.Abs(inputPath)
+	if err != nil {
+		return false, err
+	}
+	absOutput, err := filepath.Abs(outputPath)
+	if err != nil {
+		return false, err
+	}
+	if absInput == absOutput {
+		return true, nil
+	}
+
+	inputInfo, err := os.Stat(absInput)
+	if err != nil {
+		return false, err
+	}
+	outputInfo, err := os.Stat(absOutput)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(inputInfo, outputInfo), nil
+}
+
 func main() {
 	if len(os.Args) < 3 {
 		printUsage()
@@ -108,14 +135,15 @@ func main() {
 			}
 		}
 
-		// Hard guard: refuse to overwrite the input source file (even if passed explicitly via -o)
-		if cmd == "build" {
-			absIn, err1 := filepath.Abs(filePath)
-			absOut, err2 := filepath.Abs(binPath)
-			if err1 == nil && err2 == nil && absIn == absOut {
-				fmt.Fprintf(os.Stderr, "Error: refusing to overwrite input source file %q (specify a different output path with -o).\n", filePath)
-				os.Exit(1)
-			}
+		// Refuse to overwrite the input source, including through symlink or hardlink aliases.
+		sameFile, err := pathsReferToSameFile(filePath, binPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: unable to verify output path: %v\n", err)
+			os.Exit(1)
+		}
+		if sameFile {
+			fmt.Fprintf(os.Stderr, "Error: refusing to overwrite input source file %q (specify a different output path with -o).\n", filePath)
+			os.Exit(1)
 		}
 
 		// Defense in depth: type-confusion warnings (int<->pointer, incompatible pointers, implicit decls,

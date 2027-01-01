@@ -68,7 +68,7 @@ SECURITY ERROR [E402] in examples/attack_blocked.kova:4:5
 | **Network / SSRF** | Pre-DNS host checks, **TLS 1.2+** cert & hostname verification, no auto-redirects, anti-CRLF & space smuggling |
 | **Filesystem** | Linux kernel `openat2(RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS)` — blocks `../` traversal and symlink escapes |
 | **Memory & Math** | Bounds-checked `List<T>`, overflow-checked 64-bit math, value semantics (deep clone), scoped slab arena |
-| **Null & Errors** | No `null`, built-in `Option<T>` / `Result<T, E>` with `?`, exhaustive `match`, anti-DoS loop fuel limit |
+| **Null & Errors** | No `null`, built-in `Option<T>` / `Result<T, E>` with `?`, exhaustive `match`, anti-DoS execution fuel for loops and function calls |
 
 ---
 
@@ -195,7 +195,7 @@ examples/             Sample .kova programs & multi-package demo
 * Compile-time + runtime permission enforcement (`console`, `clock`, `env`, `fs.read`, `fs.write`, `net`)
 * Multi-package `import` with host `[dependencies]` ceilings and `kovac audit`
 * Real HTTP/1.1 & HTTPS (TLS 1.2+) client with host-scope, SSRF, redirect, and cert checks
-* Linux `openat2` file sandboxing, scoped bump-pointer slab arena, deep cloning, and loop fuel limits
+* Linux `openat2` file sandboxing, scoped bump-pointer slab arena, deep cloning, and execution fuel for loops and function calls
 
 **Next up:**
 * VS Code syntax highlighting extension & LSP for `.kova` files

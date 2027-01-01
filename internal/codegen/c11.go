@@ -1087,6 +1087,31 @@ static inline bool kova_is_proc_or_sys(const char* path) {
            (strncmp(p, "/sys", 4) == 0 && (p[4] == '\0' || p[4] == '/'));
 }
 
+#if defined(__linux__) && defined(SYS_openat2)
+static inline int kova_open_dir_nofollow(const char* path) {
+    int anchor_fd;
+    const char* relative_path = path;
+    if (path[0] == '/') {
+        anchor_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        while (*relative_path == '/') relative_path++;
+        if (*relative_path == '\0') relative_path = ".";
+    } else {
+        anchor_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (anchor_fd < 0) return -1;
+
+    struct open_how how;
+    memset(&how, 0, sizeof(how));
+    how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+    long fd = syscall(SYS_openat2, anchor_fd, relative_path, &how, sizeof(how));
+    int saved_errno = errno;
+    close(anchor_fd);
+    errno = saved_errno;
+    return (int)fd;
+}
+#endif
+
 static inline FILE* kova_open_scoped(const char* target, const char* const* allowed, size_t n_allowed, bool wildcard, bool for_write, const char** err_out) {
     if (kova_path_has_traversal(target)) {
         *err_out = "SECURITY VIOLATION: path traversal (..) blocked";
@@ -1162,9 +1187,11 @@ static inline FILE* kova_open_scoped(const char* target, const char* const* allo
         }
 
 #if defined(__linux__) && defined(SYS_openat2)
-        int dirfd = open(dir_open_buf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int dirfd = kova_open_dir_nofollow(dir_open_buf);
         if (dirfd < 0) {
-            *err_out = "SECURITY VIOLATION: allowed base directory inaccessible";
+            *err_out = (errno == EXDEV || errno == ELOOP)
+                ? "SECURITY VIOLATION: kernel blocked symlink or sandbox escape in allowed base directory"
+                : "SECURITY VIOLATION: allowed base directory inaccessible";
             return NULL;
         }
         struct open_how how;
@@ -1203,9 +1230,8 @@ static inline FILE* kova_open_scoped(const char* target, const char* const* allo
         *err_out = for_write ? "failed to open file for writing" : "failed to open file for reading";
         return NULL;
 #else
-        FILE* f = fopen(target, for_write ? "wb" : "rb");
-        if (!f) *err_out = for_write ? "failed to open file for writing" : "failed to open file for reading";
-        return f;
+        *err_out = "SECURITY VIOLATION: scoped filesystem access requires Linux openat2 support";
+        return NULL;
 #endif
     }
 

@@ -1193,6 +1193,56 @@ fn main() needs console {
 		}
 	}
 
+	outsideDir := filepath.Join(baseDir, "outside")
+	if err := os.MkdirAll(outsideDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	protectedFile := filepath.Join(outsideDir, "protected.txt")
+	if err := os.WriteFile(secretFile, []byte("OUTSIDE_SECRET"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(protectedFile, []byte("KEEP_UNCHANGED"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkScope := filepath.Join(baseDir, "scope_link")
+	if err := os.Symlink(outsideDir, symlinkScope); err != nil {
+		t.Fatal(err)
+	}
+	symlinkedSecret := filepath.Join(symlinkScope, "secret.txt")
+	symlinkedProtected := filepath.Join(symlinkScope, "protected.txt")
+
+	symlinkScopeSrc := `fn main()
+    needs fs.read("` + symlinkScope + `")
+    needs fs.write("` + symlinkScope + `")
+    needs console
+{
+    match fs.read("` + symlinkedSecret + `") {
+        Ok(v) => console.println("SCOPE_ROOT_READ_LEAK:" + v)
+        Err(e) => console.println("SCOPE_ROOT_READ_BLOCKED:" + e)
+    }
+    match fs.write("` + symlinkedProtected + `", "OVERWRITTEN") {
+        Ok(_) => console.println("SCOPE_ROOT_WRITE_LEAK")
+        Err(e) => console.println("SCOPE_ROOT_WRITE_BLOCKED:" + e)
+    }
+}
+`
+	outScope, codeScope := compileAndRun(t, symlinkScopeSrc, nil)
+	if codeScope != 0 {
+		t.Fatalf("symlinked scope root test failed: code=%d out=%s", codeScope, outScope)
+	}
+	for _, want := range []string{"SCOPE_ROOT_READ_BLOCKED:SECURITY VIOLATION", "SCOPE_ROOT_WRITE_BLOCKED:SECURITY VIOLATION"} {
+		if !strings.Contains(outScope, want) {
+			t.Errorf("expected %q in symlinked scope output, got:\n%s", want, outScope)
+		}
+	}
+	if strings.Contains(outScope, "SCOPE_ROOT_READ_LEAK") || strings.Contains(outScope, "SCOPE_ROOT_WRITE_LEAK") {
+		t.Fatalf("SECURITY FAILURE: symlinked granted root accessed outside files:\n%s", outScope)
+	}
+	if content, err := os.ReadFile(protectedFile); err != nil || string(content) != "KEEP_UNCHANGED" {
+		t.Fatalf("symlinked scope write changed outside file: content=%q err=%v", content, err)
+	}
+
 	// 3. Loop fuel on `for` range loop + invalid KOVA_MAX_STEPS env var safely ignored
 	forDosSrc := `fn main() needs console {
     let mut s = 0
